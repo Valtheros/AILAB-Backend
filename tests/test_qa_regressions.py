@@ -69,6 +69,7 @@ class QaRegressionTests(unittest.TestCase):
         ids = ['01234567-0000-0000-0000-000000000001', '01234567-0000-0000-0000-000000000002']
         rows = [{'id': run_id, 'run_slug': f'run-{index}', 'dataset_slug': 'data'} for index, run_id in enumerate(ids)]
         with patch.object(type(main.resource_repository), 'enabled', new_callable=PropertyMock, return_value=True), \
+             patch.object(main.resource_repository, 'assert_active_user'), \
              patch.object(main.resource_repository, 'get_task', side_effect=rows), \
              patch.object(main.training_service, 'get_training_metrics', return_value=[]), \
              patch.object(main, '_read_json_file', return_value={}), \
@@ -77,3 +78,30 @@ class QaRegressionTests(unittest.TestCase):
             result = main.compare_dataset_runs('data', ','.join(ids), request)
         self.assertEqual(len(result['runs']), 2)
         self.assertEqual(result['insights'], [])
+
+    def test_require_request_user_id_rejects_unverified_and_banned_users(self):
+        request = Request({'type': 'http', 'headers': [(b'x-user-id', b'alice')]})
+        for row in (
+            None,
+            {'id': 'alice', 'emailVerified': False, 'banned': False},
+            {'id': 'alice', 'emailVerified': True, 'banned': True},
+        ):
+            connection = type('Conn', (), {
+                '__enter__': lambda s: s,
+                '__exit__': lambda s, *_a: None,
+                'execute': lambda s, *_a, r=row: type('Res', (), {'fetchone': lambda _s: r})(),
+            })()
+            with patch.object(type(main.resource_repository), 'enabled', new_callable=PropertyMock, return_value=True), \
+                 patch.object(main.resource_repository, '_connect', return_value=connection):
+                with self.assertRaises(HTTPException) as exc:
+                    main._require_request_user_id(request)
+                self.assertEqual(exc.exception.status_code, 403)
+        verified_row = {'id': 'alice', 'emailVerified': True, 'banned': False}
+        connection = type('Conn', (), {
+            '__enter__': lambda s: s,
+            '__exit__': lambda s, *_a: None,
+            'execute': lambda s, *_a: type('Res', (), {'fetchone': lambda _s: verified_row})(),
+        })()
+        with patch.object(type(main.resource_repository), 'enabled', new_callable=PropertyMock, return_value=True), \
+             patch.object(main.resource_repository, '_connect', return_value=connection):
+            self.assertEqual(main._require_request_user_id(request), 'alice')

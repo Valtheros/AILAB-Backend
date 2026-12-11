@@ -13,7 +13,7 @@ from .trainer_utils import (
     get_device,
     optimizer_for,
     require_positive_batch_size,
-    runs_root,
+    run_results_dir,
     scheduler_for,
     set_seed,
 )
@@ -184,7 +184,7 @@ class DeepLabV3PlusTrainer(BaseTrainer):
         scheduler = scheduler_for(optimizer, str(args.get("scheduler", "cosine")), epochs)
         amp = bool(args.get("amp", True)) and device.type == "cuda"
         scaler = torch.cuda.amp.GradScaler(enabled=amp)
-        results_dir = runs_root() / config.get("project_name", "train_run")
+        results_dir = run_results_dir(config)
         results_dir.mkdir(parents=True, exist_ok=True)
         metrics_path = results_dir / "results.csv"
         best_loss = float("inf")

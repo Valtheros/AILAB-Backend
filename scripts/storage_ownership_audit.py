@@ -83,7 +83,11 @@ def audit(dataset_root, runs_root, label_upload_root, *, owners, datasets, runs,
             parts = path.relative_to(runs_root).parts
             if not parts or parts[0] == '.compute':
                 raise ValueError('invalid run storage path')
-            _assign(run_top, parts[0], item['owner_user_id'], issues, 'run')
+            if parts[0] == '.owners':
+                if len(parts) < 2 or owner_map.get(parts[1]) != item['owner_user_id']:
+                    raise ValueError('run path and owner do not match')
+            else:
+                _assign(run_top, parts[0], item['owner_user_id'], issues, 'run')
         except (KeyError, TypeError, ValueError) as exc:
             issues.append({'category': 'run', 'path': str(item.get('storage_path')), 'reason': str(exc)})
     for item in projects:
@@ -98,9 +102,11 @@ def audit(dataset_root, runs_root, label_upload_root, *, owners, datasets, runs,
         counts[name] = _inspect_children(dataset_root / name, owner_map, name, issues, optional=True)
     counts['label-studio'] = _inspect_children(label_upload_root, project_map, 'label-studio', issues)
     counts['compute'] = _inspect_children(runs_root / '.compute', job_map, 'compute', issues, optional=True)
-    if '.compute' in run_top:
+    if '.compute' in run_top or '.owners' in run_top:
         issues.append({'category': 'runs', 'path': str(runs_root / '.compute'), 'reason': 'run path overlaps system storage'})
     run_top['.compute'] = 'system'
+    run_top['.owners'] = 'system'
+    counts['runs/.owners'] = _inspect_children(runs_root / '.owners', owner_map, 'runs/.owners', issues, optional=True)
     counts['runs'] = _inspect_children(runs_root, run_top, 'runs', issues)
     for name in ('.owners', '.annotations', '.annotation-uploads', '.locks'):
         if name in dataset_top:

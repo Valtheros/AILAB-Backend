@@ -129,6 +129,52 @@ class SecurityUtilsTests(unittest.TestCase):
                 safe_extract_zip(source, target)
             self.assertTrue((target / "smoke_yolo" / "images" / "train" / "image.jpg").is_file())
 
+    def test_safe_extract_rejects_spoofed_header_file_size_and_cleans_up(self):
+        import struct
+        import zlib
+
+        payload = b"A" * 65536
+        compressor = zlib.compressobj(level=9, wbits=-zlib.MAX_WBITS)
+        compressed = compressor.compress(payload) + compressor.flush()
+        crc = zlib.crc32(payload) & 0xFFFFFFFF
+        name = b"train/class_a/bomb.jpg"
+        spoofed_size = 10
+        local_header = struct.pack(
+            "<IHHHHHIIIHH",
+            0x04034B50, 20, 0, 8, 0, 0, crc, len(compressed), spoofed_size, len(name), 0,
+        ) + name
+        cd_offset = len(local_header) + len(compressed)
+        central_header = struct.pack(
+            "<IHHHHHHIIIHHHHHII",
+            0x02014B50, 20, 20, 0, 8, 0, 0, crc, len(compressed), spoofed_size, len(name), 0, 0, 0, 0, 0, 0,
+        ) + name
+        eocd = struct.pack(
+            "<IHHHHIIH",
+            0x06054B50, 0, 0, 1, 1, len(central_header), cd_offset, 0,
+        )
+        raw_zip = local_header + compressed + central_header + eocd
+        with tempfile.TemporaryDirectory() as temp:
+            target = Path(temp) / "dataset"
+            with zipfile.ZipFile(io.BytesIO(raw_zip)) as source:
+                with self.assertRaises((zipfile.BadZipFile, ValueError)):
+                    safe_extract_zip(source, target)
+            self.assertFalse(target.exists())
+
+            archive = io.BytesIO()
+            with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED) as builder:
+                builder.writestr("train/class_a/tiny.jpg", b"A" * 10)
+            archive.seek(0)
+            with zipfile.ZipFile(archive) as source:
+                original_open = source.open
+                def spoofed_open(member, *args, **kwargs):
+                    if member.filename.endswith("tiny.jpg"):
+                        return io.BytesIO(b"A" * 1024)
+                    return original_open(member, *args, **kwargs)
+                source.open = spoofed_open
+                with self.assertRaisesRegex(ValueError, "maximum allowed size"):
+                    safe_extract_zip(source, target)
+            self.assertFalse(target.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

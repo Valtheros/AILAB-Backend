@@ -9,7 +9,7 @@ from pathlib import Path
 from error_utils import concise_error
 from rq import get_current_job
 from security_utils import contained_path, validate_slug
-from trainers.trainer_utils import runs_root
+from trainers.trainer_utils import run_results_dir, runs_root
 
 
 def _persist_status(
@@ -65,7 +65,7 @@ def run_training(config: dict) -> dict:
 
     project_name = config.get("project_name", "train_run")
     validate_slug(project_name, "project name")
-    log_dir = contained_path(runs_dir, project_name)
+    log_dir = run_results_dir(config)
     log_dir.mkdir(parents=True, exist_ok=True)
     log_path = log_dir / "train.log"
     (log_dir / "job_config.json").write_text(json.dumps(config, indent=2, ensure_ascii=False), encoding="utf-8")

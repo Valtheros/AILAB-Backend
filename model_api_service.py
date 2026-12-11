@@ -10,6 +10,7 @@ from pathlib import Path
 from redis import Redis
 
 from api_errors import PublicError
+from dataset_storage import resolve_run_dir
 from dataset_versioning import sha256_stream
 from resource_repository import resource_repository as registry
 from security_utils import contained_path
@@ -20,11 +21,11 @@ def enabled():
     return storage_enabled() and os.getenv('MODEL_API_ENABLED', 'false').lower() == 'true'
 
 
-def checkpoint(run_slug: str, model_type: str):
+def checkpoint(run_slug: str, model_type: str, owner_id: str | None = None, storage_path: str | None = None):
     from detection_inference import _yolo_checkpoint_path
     from inference_service import _checkpoint_path
 
-    root = contained_path(RUNS_DIR, run_slug)
+    root = resolve_run_dir(RUNS_DIR, run_slug, owner_id=owner_id, storage_path=storage_path)
     path = _yolo_checkpoint_path(root) if model_type == 'yolo' else _checkpoint_path(root)
     path = contained_path(root, path)
     before = path.stat()
@@ -79,9 +80,16 @@ def issue_key(connection, endpoint_id, label):
     return dict(row), secret
 
 
-def verify_checkpoint(run_slug, model_type, expected_path, expected_hash):
+def verify_checkpoint(
+    run_slug,
+    model_type,
+    expected_path,
+    expected_hash,
+    owner_id: str | None = None,
+    storage_path: str | None = None,
+):
     try:
-        path, digest = checkpoint(run_slug, model_type)
+        path, digest = checkpoint(run_slug, model_type, owner_id=owner_id, storage_path=storage_path)
     except (OSError, ValueError) as exc:
         raise PublicError('CHECKPOINT_CHANGED', 'The saved model is no longer available.', status=409) from exc
     if path != expected_path or not secrets.compare_digest(digest, expected_hash):

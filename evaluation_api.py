@@ -11,7 +11,7 @@ from pydantic import BaseModel
 
 from api_errors import PublicError
 from compute_api import ExecutionSelection
-from dataset_storage import registered_storage_path
+from dataset_storage import registered_storage_path, resolve_run_dir
 from dataset_utils import compatible_models_for_metadata
 from evaluation_repository import cancel, create_manual, public_evaluation
 from label_studio_api import owner
@@ -106,13 +106,19 @@ def delete_evaluation(evaluation_id: uuid.UUID, request: Request):
     try:
         with registry._connect() as connection:
             connection.execute('select pg_advisory_xact_lock(%s)', (registry._lock_key('user-resources:' + subject),))
-            row = connection.execute('''select e.*,t.run_slug from evaluations e join training_tasks t on t.id=e.run_id
+            row = connection.execute('''select e.*,t.run_slug,t.storage_path as run_storage_path from evaluations e join training_tasks t on t.id=e.run_id
                 where e.id=%s and e.owner_user_id=%s for update of e''', (evaluation_id, subject)).fetchone()
             if not row:
                 raise PublicError('NOT_FOUND', 'Evaluation not found.', status=404)
             if row['status'] in {'awaiting_queue', 'queued', 'running', 'stopping'}:
                 raise PublicError('EVALUATION_IN_USE', 'Cancel the evaluation before deleting its result.', status=409)
-            target = contained_path(RUNS_DIR, row['run_slug'], 'evaluations', str(evaluation_id))
+            run_dir = resolve_run_dir(
+                RUNS_DIR,
+                row['run_slug'],
+                owner_id=subject,
+                storage_path=row.get('run_storage_path'),
+            )
+            target = contained_path(run_dir, 'evaluations', str(evaluation_id))
             if target.exists():
                 removal = ReversibleDirectoryRemoval(target).apply()
             connection.execute('delete from evaluations where id=%s and owner_user_id=%s', (evaluation_id, subject))

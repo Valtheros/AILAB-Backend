@@ -11,6 +11,7 @@ from pathlib import Path
 from PIL import Image, ImageDraw
 
 from compute_repository import job_directory, registry
+from dataset_storage import resolve_run_dir
 from security_utils import contained_path
 from settings import RUNS_DIR
 
@@ -40,7 +41,13 @@ def _detection_overlay(image_path: Path, predictions: list[dict], output: Path) 
 
 def execute_batch(row: dict, device: str) -> None:
     directory = job_directory(row['id'])
-    run_dir = contained_path(RUNS_DIR, row['payload']['project_name'])
+    batch_payload = row['payload']
+    run_dir = resolve_run_dir(
+        RUNS_DIR,
+        batch_payload['project_name'],
+        owner_id=batch_payload.get('run_owner_user_id') or row.get('owner_user_id'),
+        storage_path=batch_payload.get('storage_path'),
+    )
     entries = json.loads((directory / 'input-manifest.json').read_text(encoding='utf-8'))['images']
     results, succeeded = [], 0
     _write_progress(row, 0, len(entries))

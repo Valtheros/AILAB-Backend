@@ -171,3 +171,68 @@ class QueueDurabilityTests(unittest.TestCase):
             jobs.recover()
         enqueue.assert_not_called()
         self.assertTrue(any('Worker stopped repeatedly' in call.args[0] for call in connection.execute.call_args_list))
+
+    def test_delete_account_data_preserves_deleted_at_when_bridge_fails(self):
+        context = MagicMock()
+        connection = context.__enter__.return_value
+        connection.execute.return_value.fetchone.return_value = {'exists': 1}
+        connection.execute.return_value.fetchall.side_effect = [[], [{'id': 'op-1', 'status': 'completed', 'upload_path': None}]]
+        with patch.object(jobs.registry, '_connect', return_value=context), \
+             patch.object(jobs, 'bridge', side_effect=jobs.BridgeError('down', 503)):
+            with self.assertRaises(jobs.BridgeError):
+                jobs.delete_account_data('owner')
+        self.assertFalse(any('deleted_at' in call.args[0] for call in connection.execute.call_args_list))
+
+    def test_cleanup_continues_after_bridge_error_and_clears_404_snapshots(self):
+        op_fail = {'id': '11111111-1111-1111-1111-111111111111', 'owner_user_id': 'alice', 'snapshot_id': 's1', 'upload_path': None}
+        op_404 = {'id': '22222222-2222-2222-2222-222222222222', 'owner_user_id': 'bob', 'snapshot_id': 's2', 'upload_path': None}
+        list_conn = MagicMock()
+        list_conn.execute.return_value.fetchall.return_value = [{'id': op_fail['id']}, {'id': op_404['id']}]
+        conn_1 = MagicMock()
+        conn_1.execute.return_value.fetchone.return_value = op_fail
+        conn_2 = MagicMock()
+        conn_2.execute.return_value.fetchone.return_value = op_404
+        contexts = [MagicMock(), MagicMock(), MagicMock()]
+        contexts[0].__enter__.return_value = list_conn
+        contexts[1].__enter__.return_value = conn_1
+        contexts[2].__enter__.return_value = conn_2
+
+        def fake_bridge(_owner, _action, payload):
+            if payload['snapshot'] == 's1':
+                raise jobs.BridgeError('upstream down', 503)
+            raise jobs.BridgeError('not found', 404)
+
+        with tempfile.TemporaryDirectory() as folder, \
+             patch.object(jobs, 'DATASET_DIR', Path(folder)), \
+             patch.object(jobs, 'WORK_DIR', Path(folder) / '.work'), \
+             patch.object(jobs.registry, '_connect', side_effect=contexts), \
+             patch.object(jobs, 'bridge', side_effect=fake_bridge):
+            jobs.cleanup()
+        self.assertFalse(any('snapshot_id=null' in call.args[0] for call in conn_1.execute.call_args_list))
+        self.assertTrue(any('snapshot_id=null' in call.args[0] for call in conn_2.execute.call_args_list))
+
+    def test_periodic_maintenance_isolates_failures_and_updates_timers_independently(self):
+        called = []
+        next_cleanup, next_index, next_reconcile = jobs.run_periodic_maintenance(
+            1000.0, 0.0, 0.0, 0.0,
+            cleanup_fn=lambda: (_ for _ in ()).throw(RuntimeError('cleanup boom')),
+            cleanup_indexes_fn=lambda: called.append('indexes'),
+            reconcile_fn=lambda: called.append('reconcile'),
+        )
+        self.assertEqual(called, ['indexes', 'reconcile'])
+        self.assertEqual(next_cleanup, 1060.0)
+        self.assertEqual(next_index, 4600.0)
+        self.assertEqual(next_reconcile, 1300.0)
+
+    def test_run_cancels_queued_operation_when_user_is_banned(self):
+        context = MagicMock()
+        connection = context.__enter__.return_value
+        connection.execute.return_value.fetchone.side_effect = [
+            {'id': 'op-1', 'owner_user_id': 'alice', 'status': 'queued', 'cancel_requested': False},
+            None,
+        ]
+        with tempfile.TemporaryDirectory() as folder, \
+             patch.object(jobs, 'WORK_DIR', Path(folder)), \
+             patch.object(jobs.registry, '_connect', return_value=context):
+            jobs._run('op-1')
+        self.assertTrue(any("status='cancelled'" in call.args[0] for call in connection.execute.call_args_list))

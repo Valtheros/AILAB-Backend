@@ -81,7 +81,14 @@ def update_app(app_id: uuid.UUID, body: UpdateApp, request: Request):
             _, release = service.resolve(subject, subject, app['slug'], version, connection=c)
             if not release['tested_at']:
                 raise PublicError('APP_TEST_REQUIRED', 'Complete a preview prediction before publishing this release.', status=409)
-            models.verify_checkpoint(release['run_slug'], release['model_type'], release['checkpoint_path'], release['checkpoint_sha256'])
+            models.verify_checkpoint(
+                release['run_slug'],
+                release['model_type'],
+                release['checkpoint_path'],
+                release['checkpoint_sha256'],
+                owner_id=subject,
+                storage_path=release.get('run_storage_path'),
+            )
         row = c.execute('''update model_apps set name=%s,description=%s,published=%s,active_version=%s,
             updated_at=now() where id=%s returning *''',
             (body.name if body.name is not None else app['name'], body.description if body.description is not None else app['description'],
@@ -196,9 +203,11 @@ async def predict(owner_id: str, slug: str, request: Request, file: UploadFile =
     if len(payload) > MAX_INFERENCE_IMAGE_BYTES:
         raise PublicError('IMAGE_TOO_LARGE', 'The image exceeds the 10 MiB limit.', status=413)
     run = {'id': release['run_id'], 'run_slug': release['run_slug'], 'status': release['run_status'],
-           'model_type': release['model_type'], 'task_type': release['task_type']}
+           'model_type': release['model_type'], 'task_type': release['task_type'],
+           'owner_user_id': context['owner_user_id'], 'storage_path': release.get('run_storage_path')}
     await run_in_threadpool(models.verify_checkpoint, run['run_slug'], run['model_type'],
-                            release['checkpoint_path'], release['checkpoint_sha256'])
+                            release['checkpoint_path'], release['checkpoint_sha256'],
+                            context['owner_user_id'], release.get('run_storage_path'))
     row = await submit_single(context['owner_user_id'], run, release['config'], payload, file.filename or 'image',
                               {'mode': 'auto'}, threshold, key, app_context=context)
     return service.public_job(row)

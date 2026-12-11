@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any, Iterable
 
 from .input_limits import read_yaml_limited
-from security_utils import contained_path
+from security_utils import contained_path, validate_slug
 
 
 IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".bmp", ".webp", ".tif", ".tiff"}
@@ -16,6 +16,19 @@ MASK_EXTENSIONS = {".png", ".bmp", ".tif", ".tiff"}
 
 def runs_root() -> Path:
     return Path(os.getenv("RUNS_DIR", "/app/runs")).resolve()
+
+
+def run_results_dir(config: dict[str, Any]) -> Path:
+    root = runs_root()
+    storage_path = config.get("storage_path")
+    if storage_path:
+        candidate = Path(str(storage_path))
+        if not candidate.is_absolute():
+            candidate = root / candidate
+        return contained_path(root, candidate)
+    project_name = str(config.get("project_name", "train_run") or "train_run")
+    validate_slug(project_name, "project name")
+    return contained_path(root, project_name)
 
 
 def extra(config: dict) -> dict[str, Any]:

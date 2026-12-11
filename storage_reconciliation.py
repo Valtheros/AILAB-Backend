@@ -22,6 +22,14 @@ def breakdown(root, projects, attributes=_attributes):
             for name in ['.', *files]:
                 path = Path(current) if name == '.' else Path(current) / name
                 try:
+                    linfo = os.lstat(path)
+                except FileNotFoundError:
+                    continue
+                if stat.S_ISLNK(linfo.st_mode):
+                    raise ValueError('Unexpected symbolic link in user storage')
+                if not (stat.S_ISDIR(linfo.st_mode) or stat.S_ISREG(linfo.st_mode)):
+                    continue
+                try:
                     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
                 except FileNotFoundError:
                     continue

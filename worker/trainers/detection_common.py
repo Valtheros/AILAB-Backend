@@ -13,7 +13,7 @@ from .trainer_utils import (
     optimizer_for,
     require_positive_batch_size,
     read_yaml,
-    runs_root,
+    run_results_dir,
     scheduler_for,
     set_seed,
 )
@@ -327,7 +327,7 @@ def train_detection_model(config: dict, model_kind: str, log_path: Path | None, 
     amp = bool(args.get("amp", True)) and device.type == "cuda"
     scaler = torch.cuda.amp.GradScaler(enabled=amp)
 
-    results_dir = runs_root() / config.get("project_name", "train_run")
+    results_dir = run_results_dir(config)
     results_dir.mkdir(parents=True, exist_ok=True)
     metrics_path = results_dir / "results.csv"
     best_loss = float("inf")

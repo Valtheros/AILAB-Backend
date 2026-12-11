@@ -139,10 +139,11 @@ def delete_account_data(owner):
         if any(row['status'] in ('queued', 'running') for row in rows):
             raise ValueError('Cancel or finish active Label Studio operations before deleting this account.')
         account = c.execute('select 1 from label_studio_accounts where owner_user_id=%s for update', (owner,)).fetchone()
-        c.execute('update label_studio_projects set deleted_at=coalesce(deleted_at,now()) where owner_user_id=%s', (owner,))
     if not account:
         return
     bridge(owner, 'delete-account')
+    with registry._connect() as c:
+        c.execute('update label_studio_projects set deleted_at=coalesce(deleted_at,now()) where owner_user_id=%s', (owner,))
     for row in rows:
         if row['upload_path']:
             contained_path(DATASET_DIR / '.label-studio-uploads', row['upload_path']).unlink(missing_ok=True)
@@ -353,6 +354,13 @@ def run(operation_id):
 def _run(operation_id):
     WORK_DIR.mkdir(parents=True, exist_ok=True)
     with registry._connect() as c:
+        row = c.execute("select * from label_studio_operations where id=%s and status='queued' and not cancel_requested for update", (operation_id,)).fetchone()
+        if not row:
+            return
+        active = c.execute('select 1 from "user" where id=%s and not coalesce(banned,false)', (row['owner_user_id'],)).fetchone()
+        if not active:
+            c.execute("update label_studio_operations set status='cancelled',error='This account is disabled.',updated_at=now() where id=%s", (operation_id,))
+            return
         row = c.execute("update label_studio_operations set status='running',attempt=attempt+1,heartbeat_at=now(),updated_at=now(),error=null where id=%s and status='queued' and not cancel_requested returning *", (operation_id,)).fetchone()
         if not row:
             return
@@ -447,18 +455,56 @@ def cleanup():
     with registry._connect() as c:
         rows = c.execute("select id from label_studio_operations where (upload_path is not null or snapshot_id is not null) and (status='completed' or (status in ('failed','cancelled') and updated_at < now() - interval '7 days'))").fetchall()
     for row in rows:
-        with registry._connect() as c:
-            row = c.execute("select * from label_studio_operations where id=%s and (status='completed' or (status in ('failed','cancelled') and updated_at < now() - interval '7 days')) for update skip locked", (row['id'],)).fetchone()
-            if not row:
-                continue
-            if row['snapshot_id']:
-                bridge(row['owner_user_id'], 'release-snapshot', {'snapshot': row['snapshot_id']})
-                c.execute('update label_studio_operations set snapshot_id=null where id=%s', (row['id'],))
-            if row['upload_path']:
-                path = contained_path(DATASET_DIR / '.label-studio-uploads', row['upload_path'])
-                path.unlink(missing_ok=True)
-                c.execute('update label_studio_operations set upload_path=null where id=%s', (row['id'],))
-            shutil.rmtree(contained_path(WORK_DIR, str(row['id'])), ignore_errors=True)
+        try:
+            with registry._connect() as c:
+                row = c.execute("select * from label_studio_operations where id=%s and (status='completed' or (status in ('failed','cancelled') and updated_at < now() - interval '7 days')) for update skip locked", (row['id'],)).fetchone()
+                if not row:
+                    continue
+                if row['snapshot_id']:
+                    try:
+                        bridge(row['owner_user_id'], 'release-snapshot', {'snapshot': row['snapshot_id']})
+                    except BridgeError as exc:
+                        if exc.status != 404:
+                            logger.warning('Snapshot release failed for operation %s: %s', row['id'], exc)
+                            continue
+                    c.execute('update label_studio_operations set snapshot_id=null where id=%s', (row['id'],))
+                if row['upload_path']:
+                    path = contained_path(DATASET_DIR / '.label-studio-uploads', row['upload_path'])
+                    path.unlink(missing_ok=True)
+                    c.execute('update label_studio_operations set upload_path=null where id=%s', (row['id'],))
+                shutil.rmtree(contained_path(WORK_DIR, str(row['id'])), ignore_errors=True)
+        except Exception:
+            logger.warning('Label Studio cleanup failed for operation %s; continuing.', row['id'], exc_info=True)
+
+
+def run_periodic_maintenance(now, next_cleanup, next_index_cleanup, next_reconciliation,
+                             *, cleanup_fn=cleanup, cleanup_indexes_fn=None, reconcile_fn=None):
+    if cleanup_indexes_fn is None:
+        from dataset_index_jobs import cleanup as cleanup_indexes_fn
+    if reconcile_fn is None:
+        from storage_reconciliation import reconcile as reconcile_fn
+    if now >= next_cleanup:
+        try:
+            cleanup_fn()
+            next_cleanup = now + 3600
+        except Exception:
+            logger.exception('Label Studio cleanup failed; retrying with backoff.')
+            next_cleanup = now + 60
+    if now >= next_index_cleanup:
+        try:
+            cleanup_indexes_fn()
+            next_index_cleanup = now + 3600
+        except Exception:
+            logger.exception('Dataset index cleanup failed; retrying with backoff.')
+            next_index_cleanup = now + 60
+    if now >= next_reconciliation:
+        try:
+            reconcile_fn()
+            next_reconciliation = now + 300
+        except Exception:
+            logger.exception('Storage reconciliation failed; retrying with backoff.')
+            next_reconciliation = now + 60
+    return next_cleanup, next_index_cleanup, next_reconciliation
 
 
 if __name__ == '__main__':
@@ -467,6 +513,7 @@ if __name__ == '__main__':
         recover()
     else:
         next_cleanup = 0
+        next_index_cleanup = 0
         next_reconciliation = 0
         while True:
             try:
@@ -475,14 +522,11 @@ if __name__ == '__main__':
                 recover_indexes()
                 redis = Redis.from_url(REDIS_URL)
                 Worker([Queue(QUEUE, connection=redis), Queue(INDEX_QUEUE, connection=redis)], connection=redis).work(burst=True, max_jobs=1, logging_level='WARNING')
-                if time.monotonic() >= next_cleanup:
-                    cleanup()
-                    cleanup_indexes()
-                    next_cleanup = time.monotonic() + 3600
-                if time.monotonic() >= next_reconciliation:
-                    from storage_reconciliation import reconcile
-                    reconcile()
-                    next_reconciliation = time.monotonic() + 300
+                from storage_reconciliation import reconcile
+                next_cleanup, next_index_cleanup, next_reconciliation = run_periodic_maintenance(
+                    time.monotonic(), next_cleanup, next_index_cleanup, next_reconciliation,
+                    cleanup_fn=cleanup, cleanup_indexes_fn=cleanup_indexes, reconcile_fn=reconcile,
+                )
             except Exception:
                 logger.exception('Label Studio queue unavailable; retrying.')
             time.sleep(5)

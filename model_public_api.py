@@ -11,6 +11,7 @@ from api_errors import PublicError
 from batch_upload import submit_batch
 from compute_api import batch_result_file
 import compute_repository as compute
+from dataset_storage import resolve_run_dir
 from inference_service import MAX_INFERENCE_IMAGE_BYTES
 from prediction_submission import submit_single
 from resource_repository import resource_repository as registry
@@ -79,7 +80,13 @@ async def predict(endpoint_id: uuid.UUID, request: Request, file: UploadFile = F
     payload = await file.read(MAX_INFERENCE_IMAGE_BYTES + 1)
     if len(payload) > MAX_INFERENCE_IMAGE_BYTES:
         raise PublicError('IMAGE_TOO_LARGE', 'The image exceeds the 10 MiB limit.', status=413)
-    config_path = contained_path(RUNS_DIR, run['run_slug'], 'job_config.json')
+    run_dir = resolve_run_dir(
+        RUNS_DIR,
+        run['run_slug'],
+        owner_id=principal['owner_user_id'],
+        storage_path=run.get('storage_path'),
+    )
+    config_path = contained_path(run_dir, 'job_config.json')
     try:
         config = json.loads(config_path.read_text(encoding='utf-8'))
     except (OSError, ValueError) as exc:

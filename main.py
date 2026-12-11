@@ -35,7 +35,7 @@ from dataset_utils import (
     safe_dataset_name,
     validate_dataset_for_upload,
 )
-from dataset_storage import dataset_lock_name, owner_dataset_path, owner_dataset_root, registered_storage_path
+from dataset_storage import dataset_lock_name, owner_dataset_path, owner_dataset_root, registered_storage_path, resolve_run_dir
 from dataset_versioning import MANIFEST_NAME, encode_manifest, source_manifest, write_manifest
 from inference_service import (
     MAX_INFERENCE_IMAGE_BYTES,
@@ -270,6 +270,10 @@ def _require_request_user_id(request: Request) -> str:
     user_id = _request_user_id(request)
     if not user_id:
         raise HTTPException(status_code=401, detail="Authenticated user identity is required")
+    try:
+        resource_repository.assert_active_user(user_id)
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
     return user_id
 
 
@@ -322,16 +326,23 @@ def _assert_owned_resource_visible(owner_id: str | None, request: Request) -> No
         raise HTTPException(status_code=404, detail="Resource not found")
 
 
-def _run_owner(project_name: str) -> str | None:
+def _run_owner(project_name: str, owner_id: str | None = None) -> str | None:
     if resource_repository.enabled:
-        return resource_repository.get_run_owner_by_slug(project_name)
-    config_path = contained_path(RUNS_DIR, project_name, "job_config.json")
+        return resource_repository.get_run_owner_by_slug(project_name, owner_id=owner_id)
+    config_path = contained_path(resolve_run_dir(RUNS_DIR, project_name, owner_id), "job_config.json")
     owner = _read_json_file(config_path).get("created_by")
     return str(owner) if owner else None
 
 
 def _assert_run_visible(project_name: str, request: Request) -> None:
-    _assert_owned_resource_visible(_run_owner(project_name), request)
+    request_owner = _require_request_user_id(request)
+    _assert_owned_resource_visible(_run_owner(project_name, owner_id=request_owner), request)
+
+
+def _resolve_owned_run_dir(project_name: str, owner_id: str, record: dict[str, Any] | None = None) -> Path:
+    if record is None and resource_repository.enabled:
+        record = resource_repository.get_run(owner_id, project_name)
+    return resolve_run_dir(RUNS_DIR, project_name, owner_id, (record or {}).get("storage_path"))
 
 
 def _assert_job_visible(job_id: str, request: Request) -> None:
@@ -526,11 +537,13 @@ async def _inspect_uploaded_zip(request: Request, file: UploadFile) -> dict[str,
     owner_root = owner_dataset_root(DATASET_DIR, owner_id)
     lease = getattr(request.state, 'storage_upload_lease', None)
     if lease:
-        from security_utils import MAX_ARCHIVE_ENTRIES, MAX_ARCHIVE_UNCOMPRESSED_BYTES
+        from security_utils import MAX_ARCHIVE_ENTRIES, MAX_ARCHIVE_MEMBER_BYTES, MAX_ARCHIVE_UNCOMPRESSED_BYTES
         def reserve_extraction():
             try:
                 with zipfile.ZipFile(file.file) as archive:
                     entries = archive.infolist()
+                    if any(entry.file_size < 0 or entry.file_size > MAX_ARCHIVE_MEMBER_BYTES for entry in entries):
+                        raise HTTPException(413, 'ZIP entry exceeds the supported size.')
                     expanded = sum(entry.file_size for entry in entries)
                     if len(entries) > MAX_ARCHIVE_ENTRIES or expanded > MAX_ARCHIVE_UNCOMPRESSED_BYTES:
                         raise HTTPException(413, 'ZIP expands beyond the supported size or file count.')
@@ -760,8 +773,10 @@ def get_logs(job_id: str, request: Request):
 def get_metrics(project_name: str, request: Request):
     try:
         validate_slug(project_name, "project name")
+        owner_id = _require_request_user_id(request)
         _assert_run_visible(project_name, request)
-        metrics = training_service.get_training_metrics(project_name)
+        run_dir = _resolve_owned_run_dir(project_name, owner_id)
+        metrics = training_service.get_training_metrics(project_name, owner_id=owner_id, storage_path=run_dir)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     if not metrics:
@@ -1286,7 +1301,7 @@ def delete_run(project_name: str, request: Request):
     try:
         validate_slug(project_name, "project name")
         _assert_run_visible(project_name, request)
-        project_dir = contained_path(RUNS_DIR, project_name)
+        project_dir = _resolve_owned_run_dir(project_name, owner_id, record)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     if not project_dir.exists() or not project_dir.is_dir():
@@ -1345,7 +1360,8 @@ async def predict_run(
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    config = _read_json_file(contained_path(RUNS_DIR, project_name, "job_config.json"))
+    run_dir = _resolve_owned_run_dir(project_name, owner_id, record)
+    config = _read_json_file(contained_path(run_dir, "job_config.json"))
     task_type = str((record or {}).get("task_type") or config.get("task_type") or "")
     model_type = str((record or {}).get("model_type") or config.get("model_type") or "")
     status = str((record or {}).get("status") or "")
@@ -1372,7 +1388,6 @@ async def predict_run(
         limit_mb = MAX_INFERENCE_IMAGE_BYTES / 1024 / 1024
         raise HTTPException(status_code=400, detail=f"The image is larger than the {limit_mb:.0f} MB limit.")
 
-    run_dir = contained_path(RUNS_DIR, project_name)
     if not run_dir.is_dir():
         raise HTTPException(status_code=404, detail="Run not found")
 
@@ -1444,8 +1459,9 @@ def download_run_file_query(project_name: str, request: Request, path: str):
 def download_run_file(project_name: str, file_path: str, request: Request):
     try:
         validate_slug(project_name, "project name")
+        owner_id = _require_request_user_id(request)
         _assert_run_visible(project_name, request)
-        project_dir = contained_path(RUNS_DIR, project_name)
+        project_dir = _resolve_owned_run_dir(project_name, owner_id)
         target = contained_path(project_dir, file_path)
     except ValueError:
         raise HTTPException(status_code=404, detail="File not found")
@@ -1491,30 +1507,12 @@ def admin_transfer_user_resources(user_id: str, payload: TransferResourcesReques
 def admin_delete_user_resources(user_id: str, request: Request):
     _require_admin(request)
     _assert_legacy_user_cleanup_supported(user_id)
-    with resource_repository._connect() as c:
-        try:
-            resource_repository.assert_no_pending_imports(c, user_id)
-            resource_repository.assert_storage_cleanup_allowed(c, user_id)
-        except ValueError as exc:
-            raise HTTPException(status_code=409, detail=str(exc)) from exc
-        if c.execute("select 1 from dataset_indexes where owner_user_id=%s and status in ('queued','running')", (user_id,)).fetchone():
-            raise PublicError('DATASET_IN_USE', 'Wait for dataset indexing to finish before deleting this user.', status=409)
-    if compute.enabled():
-        with resource_repository._connect() as c:
-            if c.execute('''select 1 from compute_jobs where (owner_user_id=%s or app_requester_user_id=%s)
-                    and status=any(%s)''', (user_id, user_id, ['queued', *compute.ACTIVE])).fetchone():
-                raise PublicError('RUN_IN_USE', 'Cancel active Train, Test and Model App jobs before deleting this user.', status=409)
-            if c.execute("select 1 from evaluations where owner_user_id=%s and status='awaiting_queue'", (user_id,)).fetchone():
-                raise PublicError('RUN_IN_USE', 'Cancel pending evaluations before deleting this user.', status=409)
-    from label_studio_client import BridgeError
-    from label_studio_jobs import delete_account_data
     try:
-        delete_account_data(user_id)
-    except BridgeError as exc:
-        raise HTTPException(status_code=exc.status, detail=str(exc)) from exc
+        datasets, runs = resource_repository.delete_user_resource_records(user_id)
     except ValueError as exc:
+        if isinstance(exc, PublicError):
+            raise
         raise HTTPException(status_code=409, detail=str(exc)) from exc
-    datasets, runs = resource_repository.delete_user_resource_records(user_id)
     errors: list[str] = []
     for run in runs:
         job_id = run.get("rq_job_id")
@@ -1538,6 +1536,15 @@ def admin_delete_user_resources(user_id: str, request: Request):
             errors.append(f"Training run {run.get('run_slug')} is still stopping; retry cleanup shortly")
     if errors:
         raise HTTPException(status_code=409, detail=" ".join(errors))
+    from label_studio_client import BridgeError
+    from label_studio_jobs import delete_account_data
+    try:
+        delete_account_data(user_id)
+    except BridgeError as exc:
+        raise HTTPException(status_code=exc.status, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    compute_job_ids = resource_repository.list_user_compute_job_ids(user_id)
     for run in runs:
         if not run.get("storage_path"):
             continue
@@ -1554,6 +1561,13 @@ def admin_delete_user_resources(user_id: str, request: Request):
             pass
         except Exception as exc:
             errors.append(f"Could not delete dataset {dataset.get('slug')}: {exc}")
+    for compute_job_id in compute_job_ids:
+        try:
+            shutil.rmtree(contained_path(RUNS_DIR, ".compute", str(uuid.UUID(str(compute_job_id)))))
+        except FileNotFoundError:
+            pass
+        except Exception as exc:
+            errors.append(f"Could not delete compute job {compute_job_id}: {exc}")
     if errors:
         raise HTTPException(status_code=500, detail=" ".join(errors))
     resource_repository.finalize_user_resource_delete(user_id)
@@ -1610,8 +1624,9 @@ def compare_dataset_runs(dataset_slug: str, run_ids: str, request: Request):
 
         run_slug = str(row["run_slug"])
         try:
-            metric_rows = training_service.get_training_metrics(run_slug)
-            config = _read_json_file(contained_path(RUNS_DIR, run_slug, "job_config.json"))
+            run_dir = _resolve_owned_run_dir(run_slug, owner_id, row)
+            metric_rows = training_service.get_training_metrics(run_slug, owner_id=owner_id, storage_path=run_dir)
+            config = _read_json_file(contained_path(run_dir, "job_config.json"))
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         runs.append(build_run_comparison(task_row=row, metric_rows=metric_rows, config=config))

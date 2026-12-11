@@ -11,7 +11,7 @@ import shutil
 import stat
 import uuid
 
-from dataset_storage import owner_dataset_path, registered_storage_path
+from dataset_storage import owner_dataset_path, owner_run_path, registered_storage_path
 from resource_repository import resource_repository as registry
 from settings import DATASET_DIR, RUNS_DIR, STORAGE_DIR
 from storage_service import RequestLease, check_storage_error, ledger, lease_registry, prepare
@@ -167,11 +167,14 @@ class Transfer:
         pairs = []
         for row in connection.execute("select slug,storage_path from datasets where owner_user_id=%s and status<>'deleted'", (self.source,)):
             pairs.append((registered_storage_path(DATASET_DIR, row['storage_path']), owner_dataset_path(DATASET_DIR, self.target, row['slug'])))
-        for row in connection.execute('select storage_path from training_tasks where owner_user_id=%s', (self.source,)):
+        for row in connection.execute('select run_slug,storage_path from training_tasks where owner_user_id=%s', (self.source,)):
             if row['storage_path']:
                 path = registered_storage_path(RUNS_DIR, row['storage_path'])
                 if path.exists():
-                    pairs.append((path, path))
+                    if path.is_relative_to(RUNS_DIR / '.owners') and row.get('run_slug'):
+                        pairs.append((path, owner_run_path(RUNS_DIR, self.target, row['run_slug'])))
+                    else:
+                        pairs.append((path, path))
         for row in connection.execute('select id from compute_jobs where owner_user_id=%s', (self.source,)):
             path = RUNS_DIR / '.compute' / str(row['id'])
             if path.exists():
@@ -231,6 +234,7 @@ class Transfer:
         for item in self.plan:
             if item['backup']:
                 Path(item['source']).replace(item['backup'])
+            Path(item['destination']).parent.mkdir(parents=True, exist_ok=True)
             Path(item['stage']).replace(item['destination'])
             sync_directory(Path(item['source']).parent)
             sync_directory(Path(item['destination']).parent)

@@ -31,7 +31,7 @@ def ownership_roots(owners, datasets, runs, jobs, operations, label_projects):
     for owner in owners:
         key = owner_hash(owner)
         for namespace in ('dataset/.owners', 'dataset/.annotations', 'dataset/.annotation-uploads',
-                          'dataset/.label-studio-uploads', 'storage/.uploads', 'label-studio/.uploads'):
+                          'dataset/.label-studio-uploads', 'runs/.owners', 'storage/.uploads', 'label-studio/.uploads'):
             add(namespace + '/' + key, owner)
     for namespace, records in (('dataset', datasets), ('runs', runs)):
         for row in records:
