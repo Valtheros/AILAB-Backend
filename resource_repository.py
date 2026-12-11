@@ -7,8 +7,8 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterator
 
-from settings import DATABASE_URL, DATASET_DIR
-from dataset_storage import owner_dataset_path, registered_storage_path
+from settings import DATABASE_URL, DATASET_DIR, RUNS_DIR
+from dataset_storage import owner_dataset_path, owner_run_path, registered_storage_path
 
 try:
     import psycopg
@@ -401,11 +401,17 @@ class ResourceRepository:
         with self._connect() as owned_connection:
             owned_connection.execute("update training_tasks set rq_job_id = %s, updated_at = now() where id = %s", (job_id, run_id))
 
-    def get_run_owner_by_slug(self, run_slug: str) -> str | None:
+    def get_run_owner_by_slug(self, run_slug: str, owner_id: str | None = None) -> str | None:
         if not self.enabled:
             return None
         with self._connect() as connection:
-            row = connection.execute("select owner_user_id from training_tasks where run_slug = %s limit 1", (run_slug,)).fetchone()
+            if owner_id is not None:
+                row = connection.execute(
+                    "select owner_user_id from training_tasks where owner_user_id = %s and run_slug = %s limit 1",
+                    (owner_id, run_slug),
+                ).fetchone()
+            else:
+                row = connection.execute("select owner_user_id from training_tasks where run_slug = %s limit 1", (run_slug,)).fetchone()
             return str(row["owner_user_id"]) if row and row["owner_user_id"] else None
 
     def get_run_owner_by_job(self, job_id: str) -> str | None:
@@ -472,6 +478,16 @@ class ResourceRepository:
                 "finished_at = case when %s = any(%s) then now() else finished_at end where id = %s",
                 (status, error_detail, status, ["completed", "failed", "stopped", "cancelled"], run_id),
             )
+
+    def assert_active_user(self, user_id: str) -> None:
+        if not self.enabled:
+            return
+        with self._connect() as connection:
+            row = connection.execute(
+                'select id,"emailVerified",banned from "user" where id = %s', (user_id,)
+            ).fetchone()
+            if not row or not row.get("emailVerified") or row.get("banned"):
+                raise PermissionError("An active verified AILAB account is required.")
 
     def assert_admin(self, user_id: str) -> None:
         if not self.enabled:
@@ -568,6 +584,8 @@ class ResourceRepository:
                     raise ValueError('Cancel pending evaluations before transferring resources.')
                 if connection.execute("select 1 from dataset_indexes where owner_user_id=%s and status in ('queued','running')", (source_user_id,)).fetchone():
                     raise ValueError('Wait for dataset indexing to finish before transferring resources.')
+                if connection.execute("select 1 from label_studio_operations where owner_user_id=%s and status in ('queued','running') limit 1", (source_user_id,)).fetchone():
+                    raise ValueError('Wait for active Label Studio operations to finish before transferring resources.')
                 self.assert_no_pending_imports(connection, source_user_id)
                 if _storage_transfer is None:
                     self.assert_no_storage_account(connection, source_user_id)
@@ -581,6 +599,13 @@ class ResourceRepository:
                 ).fetchone()
                 if conflict:
                     raise ValueError(f"Target user already has dataset '{conflict['slug']}'")
+                run_conflict = connection.execute(
+                    "select t.run_slug from training_tasks t join training_tasks target on target.owner_user_id = %s and target.run_slug = t.run_slug "
+                    "where t.owner_user_id = %s and t.run_slug is not null limit 1",
+                    (target_user_id, source_user_id),
+                ).fetchone()
+                if run_conflict:
+                    raise ValueError(f"Target user already has run '{run_conflict['run_slug']}'")
                 if connection.execute('''select 1 from model_apps a join model_apps b on a.slug=b.slug
                     where a.owner_user_id=%s and b.owner_user_id=%s limit 1''', (source_user_id, target_user_id)).fetchone():
                     raise ValueError('Target user already has a Model App with the same address. Remove or transfer it separately first.')
@@ -619,9 +644,34 @@ class ResourceRepository:
                     (target_user_id, source_user_id),
                 )
                 runs = connection.execute(
-                    "update training_tasks set owner_user_id = %s, created_by = %s, updated_at = now() where owner_user_id = %s returning storage_path",
-                    (target_user_id, target["email"], source_user_id),
+                    "select id, run_slug, storage_path from training_tasks where owner_user_id = %s for update",
+                    (source_user_id,),
                 ).fetchall()
+                transferred_runs: list[dict[str, Any]] = []
+                for row in runs:
+                    new_run_storage = row.get("storage_path")
+                    if row.get("storage_path"):
+                        source_run = registered_storage_path(RUNS_DIR, row["storage_path"])
+                        if source_run.is_relative_to(RUNS_DIR / ".owners") and row.get("run_slug"):
+                            dest_run = owner_run_path(RUNS_DIR, target_user_id, row["run_slug"])
+                            if _storage_transfer is None and source_run.is_dir() and source_run != dest_run:
+                                if dest_run.exists():
+                                    raise ValueError(f"Target storage already contains run '{row['run_slug']}'")
+                                dest_run.parent.mkdir(parents=True, exist_ok=True)
+                                source_run.replace(dest_run)
+                                moves.append((source_run, dest_run))
+                            new_run_storage = str(dest_run)
+                            old_prefix = str(source_run) + "/"
+                            connection.execute(
+                                "update evaluations set result_path = %s || substr(result_path, %s) where run_id = %s and result_path like %s",
+                                (str(dest_run) + "/", len(old_prefix) + 1, row["id"], old_prefix + "%"),
+                            )
+                    connection.execute(
+                        "update training_tasks set owner_user_id = %s, created_by = %s, storage_path = %s, updated_at = now() where id = %s",
+                        (target_user_id, target["email"], new_run_storage, row["id"]),
+                    )
+                    transferred_runs.append({"storage_path": new_run_storage})
+                runs = transferred_runs
                 if enabled():
                     connection.execute('update compute_jobs set owner_user_id=%s,idempotency_key=null where owner_user_id=%s', (target_user_id, source_user_id))
                 connection.execute('update evaluations set owner_user_id=%s,idempotency_key=null where owner_user_id=%s', (target_user_id, source_user_id))
@@ -683,6 +733,15 @@ class ResourceRepository:
                 continue
         return {"datasets": len(datasets), "runs": len(runs), "projects": len(projects), "workspaceMemberships": len(memberships)}
 
+    def list_user_compute_job_ids(self, user_id: str) -> list[str]:
+        if not self.enabled:
+            return []
+        with self._connect() as connection:
+            rows = connection.execute(
+                "select id from compute_jobs where owner_user_id = %s", (user_id,)
+            ).fetchall()
+            return [str(row["id"]) for row in rows]
+
     def delete_user_resource_records(self, user_id: str) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
         with self._connect() as connection:
             connection.execute("select pg_advisory_xact_lock(%s)", (self._lock_key(f"user-resources:{user_id}"),))
@@ -690,15 +749,17 @@ class ResourceRepository:
             if connection.execute("select 1 from compute_jobs where app_requester_user_id=%s and status in ('queued','dispatching','running','stopping','recovery_pending')", (user_id,)).fetchone():
                 from api_errors import PublicError
                 raise PublicError('RUN_IN_USE', 'Cancel this user\'s active Model App predictions before deleting the account.', status=409)
-            if os.getenv('COMPUTE_ENABLED', 'false').lower() == 'true':
+            if connection.execute("select 1 from compute_jobs where owner_user_id=%s and status in ('queued','dispatching','running','stopping','recovery_pending')", (user_id,)).fetchone():
                 from api_errors import PublicError
-                if connection.execute("select 1 from compute_jobs where owner_user_id=%s and status in ('queued','dispatching','running','stopping','recovery_pending')", (user_id,)).fetchone():
-                    raise PublicError('RUN_IN_USE', 'Cancel active Train and Test jobs before deleting this user.', status=409)
+                raise PublicError('RUN_IN_USE', 'Cancel active Train and Test jobs before deleting this user.', status=409)
+            if os.getenv('COMPUTE_ENABLED', 'false').lower() == 'true':
                 connection.execute('insert into compute_user_quotas(owner_user_id,accepting_jobs) values(%s,false) on conflict(owner_user_id) do update set accepting_jobs=false', (user_id,))
-            if connection.execute("select 1 from evaluations where owner_user_id=%s and status='awaiting_queue'", (user_id,)).fetchone():
+            if connection.execute("select 1 from evaluations where owner_user_id=%s and status in ('awaiting_queue','queued','running','stopping')", (user_id,)).fetchone():
                 raise ValueError('Cancel pending evaluations before deleting this user.')
             if connection.execute("select 1 from dataset_indexes where owner_user_id=%s and status in ('queued','running')", (user_id,)).fetchone():
                 raise ValueError('Wait for dataset indexing to finish before deleting this user.')
+            if connection.execute("select 1 from label_studio_operations where owner_user_id=%s and status in ('queued','running')", (user_id,)).fetchone():
+                raise ValueError('Cancel or finish active Label Studio operations before deleting this account.')
             self.assert_no_pending_imports(connection, user_id)
             self.assert_storage_cleanup_allowed(connection, user_id)
             connection.execute('''update model_api_keys set revoked_at=coalesce(revoked_at,now())

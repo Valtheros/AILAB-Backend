@@ -21,7 +21,7 @@ except ImportError:  # Lightweight unit-test stubs do not expose rq.exceptions.
         pass
 
 from dataset_utils import compatible_models_for_metadata, inspect_dataset, prepare_dataset_for_model, read_yaml_limited
-from dataset_storage import registered_storage_path
+from dataset_storage import owner_run_path, owner_run_root, registered_storage_path, resolve_run_dir
 import storage_service
 from model_catalog import get_model
 from security_utils import contained_path, validate_slug
@@ -242,7 +242,7 @@ class TrainingService:
             raise PermissionError("Authenticated user identity is required to start training.")
         validate_slug(project_name, "project name")
         self.runs_dir.mkdir(parents=True, exist_ok=True)
-        project_dir = contained_path(self.runs_dir, project_name)
+        project_dir = owner_run_path(self.runs_dir, owner_id, project_name)
         if project_dir.exists():
             raise FileExistsError(f"Run '{project_name}' already exists.")
 
@@ -283,6 +283,7 @@ class TrainingService:
                     "job_id": planned_job_id,
                     "task_type": task_type, "model_type": model_type, "model_name": model_name,
                     "epochs": epochs, "batch_size": batch_size, "project_name": project_name,
+                    "storage_path": str(project_dir),
                     "dataset_name": dataset_path.name, "dataset_path": str(worker_dataset_path),
                     "source_dataset_path": str(dataset_path), "data_yaml_path": data_yaml_path,
                     "dataset_version_id": str(dataset_record['id']),
@@ -308,6 +309,7 @@ class TrainingService:
                         task_type=task_type, model_type=model_type, model_name=model_name, params=stored_params,
                         storage_path=project_dir, job_id=planned_job_id, connection=connection,
                     )
+                project_dir.parent.mkdir(parents=True, exist_ok=True)
                 project_dir.mkdir(parents=False, exist_ok=False)
                 reserved_project_dir = True
                 if storage_lease:
@@ -370,10 +372,10 @@ class TrainingService:
         print(f"[TrainingService] Job enqueued: {job.id} ({queue_name}: {task_type}/{model_type}/{model_name})")
         return job.id
 
-    def _run_owner(self, project_name: str) -> str | None:
+    def _run_owner(self, project_name: str, owner_id: str | None = None) -> str | None:
         try:
             validate_slug(project_name, "project name")
-            config_path = contained_path(self.runs_dir, project_name, "job_config.json")
+            config_path = resolve_run_dir(self.runs_dir, project_name, owner_id) / "job_config.json"
             config = json.loads(config_path.read_text(encoding="utf-8"))
         except Exception:
             return None
@@ -461,7 +463,8 @@ class TrainingService:
     def _job_log_path(self, job_id: str) -> Path | None:
         record = compute.training_record(job_id)
         if record:
-            path = contained_path(self.runs_dir, record['run_slug'], 'train.log')
+            run_dir = resolve_run_dir(self.runs_dir, record['run_slug'], record.get('owner_user_id'), record.get('storage_path'))
+            path = contained_path(run_dir, 'train.log')
             return path if path.is_file() else None
         if not self.redis:
             return None
@@ -492,9 +495,15 @@ class TrainingService:
         except Exception:
             return "", offset, False
 
-    def get_training_metrics(self, project_name: str) -> list[dict[str, str]]:
+    def get_training_metrics(
+        self,
+        project_name: str,
+        owner_id: str | None = None,
+        storage_path: str | Path | None = None,
+    ) -> list[dict[str, str]]:
         validate_slug(project_name, "project name")
-        results_path = contained_path(self.runs_dir, project_name, "results.csv")
+        run_dir = resolve_run_dir(self.runs_dir, project_name, owner_id, storage_path)
+        results_path = contained_path(run_dir, "results.csv")
         if not results_path.exists():
             return []
         try:
@@ -561,7 +570,13 @@ class TrainingService:
             return []
         runs_by_slug: dict[str, dict[str, Any]] = {}
         registered = {row["run_slug"]: row for row in resource_repository.list_runs(owner_id)} if resource_repository.enabled else None
-        for project_dir in sorted(self.runs_dir.iterdir(), key=lambda path: path.stat().st_mtime, reverse=True):
+        owner_dir = owner_run_root(self.runs_dir, owner_id)
+        candidate_dirs: list[Path] = []
+        if owner_dir.is_dir():
+            candidate_dirs.extend(owner_dir.iterdir())
+        if self.runs_dir.is_dir():
+            candidate_dirs.extend(self.runs_dir.iterdir())
+        for project_dir in sorted(candidate_dirs, key=lambda path: path.stat().st_mtime, reverse=True):
             if not project_dir.is_dir() or project_dir.name.startswith("."):
                 continue
             config_path = project_dir / "job_config.json"
@@ -575,7 +590,11 @@ class TrainingService:
             run_owner = record.get("owner_user_id") if record else config.get("created_by")
             if registered is not None and record is None:
                 continue
+            if record and record.get("storage_path") and registered_storage_path(self.runs_dir, record["storage_path"]) != project_dir.resolve():
+                continue
             if run_owner != owner_id:
+                continue
+            if project_dir.name in runs_by_slug:
                 continue
 
             files = []
@@ -594,7 +613,7 @@ class TrainingService:
                     )
 
             latest_metrics = None
-            metrics = self.get_training_metrics(project_dir.name)
+            metrics = self.get_training_metrics(project_dir.name, owner_id=owner_id, storage_path=project_dir)
             if metrics:
                 latest_metrics = metrics[-1]
 

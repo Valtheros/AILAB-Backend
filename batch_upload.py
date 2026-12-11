@@ -14,6 +14,7 @@ from batch_inputs import MAX_BATCH_BYTES, MAX_BATCH_IMAGES, MAX_IMAGE_BYTES, ext
 from dataset_utils import IMAGE_EXTENSIONS
 from api_errors import PublicError
 from compute_repository import create_job, execution_selection, job_directory, registry, require_enabled
+from dataset_storage import resolve_run_dir
 from resource_guard import estimate_training_memory
 from security_utils import contained_path
 from settings import RUNS_DIR
@@ -97,7 +98,12 @@ async def submit_batch(owner_id: str, run: dict, files, selection: dict, thresho
     if not key or len(key) > 128:
         raise PublicError('IDEMPOTENCY_REQUIRED', 'A valid request key is required.')
     selection = execution_selection(selection)
-    run_dir = contained_path(RUNS_DIR, run['run_slug'])
+    run_dir = resolve_run_dir(
+        RUNS_DIR,
+        run['run_slug'],
+        owner_id=run.get('owner_user_id') or owner_id,
+        storage_path=run.get('storage_path'),
+    )
     if not run_dir.is_dir():
         raise PublicError('NOT_FOUND', 'Run not found.', status=404)
     try:
@@ -139,6 +145,7 @@ async def submit_batch(owner_id: str, run: dict, files, selection: dict, thresho
         if not any(not image.get('error') for image in images):
             raise PublicError('INVALID_BATCH', 'No usable images were found in this batch.', status=400)
         payload = {'project_name': run['run_slug'], 'model_type': run['model_type'], 'task_type': run['task_type'],
+                   'run_owner_user_id': run.get('owner_user_id') or owner_id, 'storage_path': run.get('storage_path'),
                    'threshold': threshold, 'input_sha256': digest, 'input_name': f'{len(images)} images', 'input_bytes': total}
         if principal:
             payload.update(checkpoint_path=principal['checkpoint_path'], checkpoint_sha256=principal['checkpoint_sha256'])

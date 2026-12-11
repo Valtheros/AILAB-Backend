@@ -40,7 +40,7 @@ def _public(row):
 
 
 def _endpoint(connection, subject, endpoint_id, lock=False):
-    row = connection.execute('''select e.*,t.run_slug,t.model_type,t.status as run_status from model_endpoints e
+    row = connection.execute('''select e.*,t.run_slug,t.model_type,t.status as run_status,t.storage_path as run_storage_path from model_endpoints e
         join training_tasks t on t.id=e.run_id where e.id=%s and e.owner_user_id=%s and t.owner_user_id=%s'''
         + (' for update of e' if lock else ''), (endpoint_id, subject, subject)).fetchone()
     if not row:
@@ -65,7 +65,7 @@ def create_endpoint(payload: EndpointRequest, request: Request):
     subject = owner(request)['id']
     with registry._connect() as connection:
         connection.execute('select pg_advisory_xact_lock(%s)', (registry._lock_key('user-resources:' + subject),))
-        run = connection.execute('''select id,run_slug,model_type,status from training_tasks where owner_user_id=%s
+        run = connection.execute('''select id,run_slug,model_type,status,storage_path from training_tasks where owner_user_id=%s
             and run_slug=%s for update''', (subject, payload.runSlug)).fetchone()
         if not run:
             raise PublicError('NOT_FOUND', 'Run not found.', status=404)
@@ -75,7 +75,12 @@ def create_endpoint(payload: EndpointRequest, request: Request):
         if previous:
             raise PublicError('ENDPOINT_EXISTS', 'This run already has a model endpoint.', status=409)
         try:
-            path, digest = service.checkpoint(run['run_slug'], run['model_type'])
+            path, digest = service.checkpoint(
+                run['run_slug'],
+                run['model_type'],
+                owner_id=subject,
+                storage_path=run.get('storage_path'),
+            )
         except (OSError, ValueError) as exc:
             raise PublicError('CHECKPOINT_UNAVAILABLE', 'The saved checkpoint is unavailable.', status=409) from exc
         row = connection.execute('''insert into model_endpoints(owner_user_id,run_id,checkpoint_path,checkpoint_sha256)
@@ -94,7 +99,14 @@ def update_endpoint(endpoint_id: uuid.UUID, payload: EndpointUpdate, request: Re
             if row['run_status'] != 'completed':
                 raise PublicError('RUN_NOT_COMPLETED', 'Only completed runs can be exposed.', status=409)
             try:
-                service.verify_checkpoint(row['run_slug'], row['model_type'], row['checkpoint_path'], row['checkpoint_sha256'])
+                service.verify_checkpoint(
+                    row['run_slug'],
+                    row['model_type'],
+                    row['checkpoint_path'],
+                    row['checkpoint_sha256'],
+                    owner_id=row['owner_user_id'],
+                    storage_path=row.get('run_storage_path'),
+                )
             except OSError as exc:
                 raise PublicError('CHECKPOINT_UNAVAILABLE', 'The saved checkpoint is unavailable.', status=409) from exc
         row = connection.execute('update model_endpoints set enabled=%s,updated_at=now() where id=%s returning *',

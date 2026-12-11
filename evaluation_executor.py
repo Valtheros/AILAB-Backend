@@ -11,7 +11,7 @@ from pathlib import Path
 
 import numpy as np
 
-from dataset_storage import registered_storage_path
+from dataset_storage import registered_storage_path, resolve_run_dir
 from dataset_utils import IMAGE_EXTENSIONS
 from dataset_versioning import sha256_stream, verify_source
 from evaluation_metrics import classification_report, semantic_report
@@ -360,14 +360,19 @@ def _evaluate_semantic(row, dataset_root, metadata, run_dir, writer, device):
 def evaluate_job(row: dict, device: str):
     evaluation_id = row['payload']['evaluation_id']
     with registry._connect() as connection:
-        evaluation = connection.execute('''select e.*,d.storage_path,d.metadata,d.content_sha256,t.model_type,t.task_type,t.run_slug
+        evaluation = connection.execute('''select e.*,d.storage_path,d.metadata,d.content_sha256,t.model_type,t.task_type,t.run_slug,t.storage_path as run_storage_path
             from evaluations e join datasets d on d.id=e.dataset_version_id join training_tasks t on t.id=e.run_id
             where e.id=%s and e.compute_job_id=%s and e.owner_user_id=%s and e.status='running' and d.status='active' ''',
             (evaluation_id, row['id'], row['owner_user_id'])).fetchone()
     if not evaluation:
         raise ValueError('Evaluation or dataset is no longer available.')
     dataset_root = registered_storage_path(DATASET_DIR, evaluation['storage_path'])
-    run_dir = contained_path(RUNS_DIR, evaluation['run_slug'])
+    run_dir = resolve_run_dir(
+        RUNS_DIR,
+        evaluation['run_slug'],
+        owner_id=row['owner_user_id'],
+        storage_path=evaluation.get('run_storage_path'),
+    )
     config = json.loads((run_dir / 'job_config.json').read_text(encoding='utf-8'))
     source_verified = verify_source(dataset_root, evaluation['dataset_content_sha256'])
     from detection_inference import _yolo_checkpoint_path

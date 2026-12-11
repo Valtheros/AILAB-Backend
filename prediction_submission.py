@@ -38,6 +38,7 @@ async def submit_single(owner_id, run, config, payload, filename, selection, thr
                                 namespace='runs', path=directory.relative_to(RUNS_DIR))
     directory.mkdir(parents=True, exist_ok=storage_service.enabled())
     data = {'project_name': run['run_slug'], 'model_type': run['model_type'], 'task_type': run['task_type'],
+            'run_owner_user_id': run.get('owner_user_id') or owner_id, 'storage_path': run.get('storage_path'),
             'threshold': threshold, 'input_sha256': hashlib.sha256(payload).hexdigest(),
             'input_name': safe_image_name(filename), 'input_bytes': len(payload)}
     if principal:

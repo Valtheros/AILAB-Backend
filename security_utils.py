@@ -147,6 +147,8 @@ def _validate_archive_member(member: zipfile.ZipInfo, target_dir: Path) -> None:
     mode = member.external_attr >> 16
     if stat.S_ISLNK(mode):
         raise ValueError("ZIP symbolic links are not supported")
+    if member.file_size < 0 or member.compress_size < 0:
+        raise ValueError("ZIP entry has an invalid size")
     if member.file_size > MAX_ARCHIVE_MEMBER_BYTES:
         raise ValueError("ZIP entry exceeds the maximum allowed size")
     if member.file_size and member.compress_size == 0:
@@ -176,18 +178,38 @@ def safe_extract_zip(zip_file: zipfile.ZipFile, target_dir: Path) -> None:
             raise ValueError("ZIP expands beyond the maximum allowed size")
 
     target_dir.mkdir(parents=True, exist_ok=False)
-    for member in members:
-        filename = member.filename.replace("\\", "/").rstrip("/")
-        destination = contained_path(target_dir, filename)
-        is_implied_directory = filename in implied_directories
-        if member.is_dir() or (is_implied_directory and member.file_size == 0):
-            destination.mkdir(parents=True, exist_ok=True)
-            continue
-        if is_implied_directory:
-            raise ValueError("ZIP contains a file and directory with the same path")
-        destination.parent.mkdir(parents=True, exist_ok=True)
-        with zip_file.open(member, "r") as source, open(destination, "wb") as output:
-            shutil.copyfileobj(source, output, length=1024 * 1024)
+    actual_total = 0
+    chunk_size = 1024 * 1024
+    try:
+        for member in members:
+            filename = member.filename.replace("\\", "/").rstrip("/")
+            destination = contained_path(target_dir, filename)
+            is_implied_directory = filename in implied_directories
+            if member.is_dir() or (is_implied_directory and member.file_size == 0):
+                destination.mkdir(parents=True, exist_ok=True)
+                continue
+            if is_implied_directory:
+                raise ValueError("ZIP contains a file and directory with the same path")
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            member_written = 0
+            ratio_limit = member.compress_size * MAX_COMPRESSION_RATIO if member.compress_size else 0
+            with zip_file.open(member, "r") as source, open(destination, "wb") as output:
+                while True:
+                    chunk = source.read(chunk_size)
+                    if not chunk:
+                        break
+                    member_written += len(chunk)
+                    actual_total += len(chunk)
+                    if member_written > MAX_ARCHIVE_MEMBER_BYTES or member_written > member.file_size:
+                        raise ValueError("ZIP entry exceeds the maximum allowed size")
+                    if member_written > ratio_limit:
+                        raise ValueError("ZIP entry has an unsafe compression ratio")
+                    if actual_total > MAX_ARCHIVE_UNCOMPRESSED_BYTES:
+                        raise ValueError("ZIP expands beyond the maximum allowed size")
+                    output.write(chunk)
+    except Exception:
+        shutil.rmtree(target_dir, ignore_errors=True)
+        raise
 
 
 async def save_upload_to_temp(file, root: Path) -> Path:

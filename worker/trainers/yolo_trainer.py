@@ -6,7 +6,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from .base_trainer import BaseTrainer
-from .trainer_utils import IMAGE_EXTENSIONS, read_yaml, runs_root
+from .trainer_utils import IMAGE_EXTENSIONS, read_yaml, run_results_dir
 
 
 @contextmanager
@@ -225,19 +225,20 @@ class YOLOTrainer(BaseTrainer):
             self._write_log(log_path, _format_epoch_log(trainer))
 
         model.add_callback("on_fit_epoch_end", log_epoch)
+        target_dir = run_results_dir(config)
         with _without_untrusted_label_cache():
             results = model.train(
                 data=data_yaml,
                 epochs=epochs,
                 batch=batch_size,
-                project=str(runs_root()),
-                name=project_name,
+                project=str(target_dir.parent),
+                name=target_dir.name,
                 exist_ok=True,
                 task=config.get("task", "detect"),
                 **extra_args,
             )
 
-        fallback_dir = runs_root() / project_name
+        fallback_dir = target_dir
         results_dir = str(results.save_dir) if results and hasattr(results, "save_dir") else str(fallback_dir)
         self._write_log(log_path, f"[YOLOTrainer] results={results_dir}")
 

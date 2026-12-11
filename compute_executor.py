@@ -9,7 +9,7 @@ import sys
 from pathlib import Path
 
 from compute_repository import job_directory, registry
-from dataset_storage import registered_storage_path
+from dataset_storage import registered_storage_path, resolve_run_dir
 from dataset_versioning import verify_source
 from security_utils import contained_path
 from settings import DATASET_DIR, RUNS_DIR
@@ -52,9 +52,18 @@ def run(job_id, token):
         if device == 'cuda:0' and (not torch.cuda.is_available() or torch.cuda.device_count() != 1):
             raise RuntimeError('Assigned GPU is unavailable. CPU fallback is disabled.')
         payload = row['payload']
+        run_owner_id = payload.get('run_owner_user_id') or row.get('owner_user_id')
+        run_storage_path = payload.get('storage_path')
         if row['kind'] in {'predict', 'batch_predict'} and payload.get('checkpoint_sha256'):
             from model_api_service import verify_checkpoint
-            verify_checkpoint(payload['project_name'], payload['model_type'], payload['checkpoint_path'], payload['checkpoint_sha256'])
+            verify_checkpoint(
+                payload['project_name'],
+                payload['model_type'],
+                payload['checkpoint_path'],
+                payload['checkpoint_sha256'],
+                owner_id=run_owner_id,
+                storage_path=run_storage_path,
+            )
         if row['kind'] == 'train':
             from worker_app import run_training
             config = {**payload, 'compute_job_id': job_id,
@@ -66,7 +75,12 @@ def run(job_id, token):
             if source:
                 verify_source(source, expected)
         elif row['kind'] == 'predict':
-            run_dir = contained_path(RUNS_DIR, payload['project_name'])
+            run_dir = resolve_run_dir(
+                RUNS_DIR,
+                payload['project_name'],
+                owner_id=run_owner_id,
+                storage_path=run_storage_path,
+            )
             image = (directory / 'input').read_bytes()
             model, task = payload['model_type'], payload['task_type']
             if task == 'image_classification':
@@ -94,7 +108,14 @@ def run(job_id, token):
         else:
             raise ValueError('Unsupported compute job type.')
         if row['kind'] in {'predict', 'batch_predict'} and payload.get('checkpoint_sha256'):
-            verify_checkpoint(payload['project_name'], payload['model_type'], payload['checkpoint_path'], payload['checkpoint_sha256'])
+            verify_checkpoint(
+                payload['project_name'],
+                payload['model_type'],
+                payload['checkpoint_path'],
+                payload['checkpoint_sha256'],
+                owner_id=run_owner_id,
+                storage_path=run_storage_path,
+            )
         if row['kind'] != 'evaluate':
             outcome = {'status': 'completed', 'result_path': str(directory / 'result.json') if row['kind'] in {'predict', 'batch_predict'} else None}
             if row['kind'] == 'train':

@@ -8,6 +8,7 @@ from urllib.parse import quote
 
 from api_errors import PublicError
 import compute_repository as compute
+from dataset_storage import resolve_run_dir
 from label_studio_api import owner
 import model_api_service as models
 from resource_repository import resource_repository as registry
@@ -51,8 +52,19 @@ def add_release(connection, app, run_slug):
                      (previous['model_type'] == 'mask_rcnn') != (run['model_type'] == 'mask_rcnn')):
         raise PublicError('APP_TASK_MISMATCH', 'Select a run with the same task type as this app.', status=409)
     try:
-        path, digest = models.checkpoint(run['run_slug'], run['model_type'])
-        config = json.loads(contained_path(RUNS_DIR, run_slug, 'job_config.json').read_text())
+        path, digest = models.checkpoint(
+            run['run_slug'],
+            run['model_type'],
+            owner_id=app['owner_user_id'],
+            storage_path=run.get('storage_path'),
+        )
+        run_dir = resolve_run_dir(
+            RUNS_DIR,
+            run_slug,
+            owner_id=app['owner_user_id'],
+            storage_path=run.get('storage_path'),
+        )
+        config = json.loads(contained_path(run_dir, 'job_config.json').read_text())
     except (OSError, ValueError) as exc:
         raise PublicError('CHECKPOINT_UNAVAILABLE', 'The saved model or configuration is unavailable.', status=409) from exc
     existing = connection.execute('select id from model_app_releases where app_id=%s and run_id=%s and checkpoint_sha256=%s',
@@ -104,7 +116,7 @@ def resolve(subject, owner_id, slug, version=None, connection=None, *, lock=Fals
         selected = version if version is not None else row['active_version']
         if not selected:
             raise PublicError('APP_RELEASE_REQUIRED', 'Select a release to preview before publishing.', status=409)
-        release = c.execute('''select r.*,t.run_slug,t.status as run_status from model_app_releases r
+        release = c.execute('''select r.*,t.run_slug,t.status as run_status,t.storage_path as run_storage_path from model_app_releases r
             join training_tasks t on t.id=r.run_id where r.app_id=%s and r.version=%s
             and t.owner_user_id=%s''', (row['id'], selected, owner_id)).fetchone()
         if not release or release['run_status'] != 'completed':
