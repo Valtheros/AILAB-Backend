@@ -56,6 +56,7 @@ if "rq.command" not in sys.modules:
 if "rq.job" not in sys.modules:
     sys.modules["rq.job"] = types.SimpleNamespace(Job=types.SimpleNamespace, JobStatus=types.SimpleNamespace)
 
+from dataset_storage import owner_run_path
 from dataset_utils import compatible_models_for_metadata, inspect_dataset, inspect_dataset_for_upload, prepare_dataset_for_model, validate_dataset_for_upload
 from worker.trainers.classification_common import _batch_size_for
 from worker.trainers import detection_datasets as detection_datasets_module
@@ -784,11 +785,12 @@ class TrainingServiceOwnershipTests(unittest.TestCase):
             self.assertTrue(Path(queued_config["data_yaml_path"]).is_file())
             self.assertEqual(queued_config["dataset_export"]["export_format"], "yolo_detection")
 
-    def test_start_training_reserves_project_name_globally(self):
+    def test_start_training_isolates_same_project_name_per_owner(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             service = self._queued_service(root)
             self._imagefolder_dataset(root, "dataset_a", owner_id="owner-a")
+            self._imagefolder_dataset(root, "dataset_b", owner_id="owner-b")
 
             job_id = service.start_training_container(
                 task_type="image_classification",
@@ -801,7 +803,9 @@ class TrainingServiceOwnershipTests(unittest.TestCase):
                 owner_id="owner-a",
             )
             self.assertEqual(job_id, "job-1")
-            self.assertTrue((service.runs_dir / "shared_run" / "job_config.json").is_file())
+            run_a = owner_run_path(service.runs_dir, "owner-a", "shared_run")
+            self.assertTrue((run_a / "job_config.json").is_file())
+
             with self.assertRaises(FileExistsError):
                 service.start_training_container(
                     task_type="image_classification",
@@ -811,8 +815,25 @@ class TrainingServiceOwnershipTests(unittest.TestCase):
                     batch_size=1,
                     project_name="shared_run",
                     dataset_name="dataset_a",
-                    owner_id="owner-b",
+                    owner_id="owner-a",
                 )
+
+            job_id_b = service.start_training_container(
+                task_type="image_classification",
+                model_type="resnet",
+                model_name="resnet50",
+                epochs=1,
+                batch_size=1,
+                project_name="shared_run",
+                dataset_name="dataset_b",
+                owner_id="owner-b",
+            )
+            self.assertEqual(job_id_b, "job-1")
+            run_b = owner_run_path(service.runs_dir, "owner-b", "shared_run")
+            self.assertTrue((run_b / "job_config.json").is_file())
+            self.assertNotEqual(run_a, run_b)
+            self.assertEqual(service._run_owner("shared_run", owner_id="owner-a"), "owner-a")
+            self.assertEqual(service._run_owner("shared_run", owner_id="owner-b"), "owner-b")
 
     def test_run_owner_reads_job_config(self):
         with tempfile.TemporaryDirectory() as temp:

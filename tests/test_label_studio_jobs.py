@@ -186,16 +186,19 @@ class QueueDurabilityTests(unittest.TestCase):
     def test_cleanup_continues_after_bridge_error_and_clears_404_snapshots(self):
         op_fail = {'id': '11111111-1111-1111-1111-111111111111', 'owner_user_id': 'alice', 'snapshot_id': 's1', 'upload_path': None}
         op_404 = {'id': '22222222-2222-2222-2222-222222222222', 'owner_user_id': 'bob', 'snapshot_id': 's2', 'upload_path': None}
+        expired_conn = MagicMock()
+        expired_conn.execute.return_value.fetchall.return_value = []
         list_conn = MagicMock()
         list_conn.execute.return_value.fetchall.return_value = [{'id': op_fail['id']}, {'id': op_404['id']}]
         conn_1 = MagicMock()
         conn_1.execute.return_value.fetchone.return_value = op_fail
         conn_2 = MagicMock()
         conn_2.execute.return_value.fetchone.return_value = op_404
-        contexts = [MagicMock(), MagicMock(), MagicMock()]
-        contexts[0].__enter__.return_value = list_conn
-        contexts[1].__enter__.return_value = conn_1
-        contexts[2].__enter__.return_value = conn_2
+        contexts = [MagicMock(), MagicMock(), MagicMock(), MagicMock()]
+        contexts[0].__enter__.return_value = expired_conn
+        contexts[1].__enter__.return_value = list_conn
+        contexts[2].__enter__.return_value = conn_1
+        contexts[3].__enter__.return_value = conn_2
 
         def fake_bridge(_owner, _action, payload):
             if payload['snapshot'] == 's1':
