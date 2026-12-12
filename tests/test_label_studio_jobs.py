@@ -88,8 +88,10 @@ class QueueDurabilityTests(unittest.TestCase):
             preview.mkdir(parents=True)
             original = root / 'original.png'
             original.touch()
-            with patch.object(jobs, 'DATASET_DIR', root), patch.object(jobs.registry, '_connect', return_value=context), patch.object(jobs.registry, 'upsert_dataset') as register:
+            with patch.object(jobs, 'DATASET_DIR', root), patch.object(jobs.registry, '_connect', return_value=context), \
+                 patch.object(jobs.registry, 'upsert_dataset') as register, patch.object(jobs, 'request_storage_reconcile') as refresh:
                 self.assertEqual(jobs.accept_preview('owner', 'preview', discard=True), {'discarded': True})
+                refresh.assert_called_once_with('owner')
                 register.assert_not_called()
             self.assertFalse(preview.exists())
             self.assertTrue(original.exists())
@@ -213,6 +215,13 @@ class QueueDurabilityTests(unittest.TestCase):
             jobs.cleanup()
         self.assertFalse(any('snapshot_id=null' in call.args[0] for call in conn_1.execute.call_args_list))
         self.assertTrue(any('snapshot_id=null' in call.args[0] for call in conn_2.execute.call_args_list))
+
+    def test_pending_storage_refresh_does_not_wait_for_or_reset_periodic_sweep(self):
+        refresh = MagicMock()
+        with patch.object(jobs, '_NEXT_STAGED_CLEANUP', 9000.0):
+            timers = jobs.run_periodic_maintenance(1000, 1500, 1500, 1300, reconcile_fn=refresh)
+        self.assertEqual(timers, (1500, 1500, 1300))
+        refresh.assert_called_once_with(requested_only=True)
 
     def test_periodic_maintenance_isolates_failures_and_updates_timers_independently(self):
         called = []

@@ -251,6 +251,50 @@ class StorageReservationsIntegrationTests(unittest.TestCase):
             self.assertIsNotNone(connection.execute('select 1 from storage_accounts where owner_user_id=%s', ('bob',)).fetchone())
             connection.execute('delete from "user" where id=%s', ('alice',))
 
+    def test_account_refresh_coalesces_and_preserves_deletes_during_scan(self):
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+        import storage_api
+        import storage_service
+        import storage_reconciliation as snapshots
+
+        app = FastAPI()
+        app.include_router(storage_api.router)
+        alice = self.ready('alice')
+        self.ready('bob')
+        with registry._connect() as connection:
+            connection.execute("""update storage_accounts set breakdown='{"runs":40000}',
+                reconciled_at=now()-interval '3 minutes'""")
+        with patch.dict(os.environ, {'STORAGE_ENFORCEMENT': 'true'}), \
+             patch.object(storage_api, 'ledger', self.ledger), patch.object(storage_service, 'ledger', self.ledger), \
+             patch.object(snapshots, 'breakdown') as scan, TestClient(app) as client:
+            def read(refresh=False):
+                return client.get('/api/storage', params={'refresh': refresh}, headers={'x-user-id': 'alice'}).json()
+
+            snapshots.reconcile(requested_only=True)
+            scan.assert_not_called()
+            self.assertTrue(read(True)['refreshPending'])
+            stamp = self.account('alice')['updated_at']
+            self.assertEqual(read(True)['breakdown'], {})
+            self.assertEqual(self.account('alice')['updated_at'], stamp)
+            self.assertIsNotNone(self.account('bob')['reconciled_at'])
+
+            def delete_during_scan(root, projects):
+                self.assertEqual(projects, {alice['project_id']: 'alice'})
+                snapshots.request_storage_reconcile('alice')
+                return {'alice': {'runs': 40000}}
+            scan.side_effect = delete_during_scan
+            snapshots.reconcile(requested_only=True)
+            self.assertTrue(read()['refreshPending'])
+            scan.side_effect = None
+            scan.return_value = {'alice': {}}
+            snapshots.reconcile(requested_only=True)
+            self.assertFalse(read(True)['refreshPending'])
+            self.assertEqual(read()['breakdown'], {})
+            snapshots.request_storage_reconcile('alice')
+            self.assertTrue(read()['refreshPending'])
+            self.assertEqual(self.account('bob')['breakdown'], {'runs': 40000})
+
     def test_storage_api_is_owner_scoped_and_admin_limit_requires_admin(self):
         from fastapi import FastAPI
         from fastapi.responses import JSONResponse

@@ -81,6 +81,7 @@ from model_app_api import management_router as model_apps_router, router as shar
 import model_app_service
 from api_errors import PublicError, error_info
 import storage_service
+from storage_reconciliation import request_storage_reconcile
 from storage_uploads import StorageUploadMiddleware
 
 
@@ -972,6 +973,7 @@ def discard_staged_upload(token: str, request: Request):
             logging.getLogger(__name__).exception("Failed to clear staged upload for %s", owner_id)
             raise HTTPException(status_code=503, detail="Could not clear the staged upload. Please retry.") from exc
     if discarded:
+        request_storage_reconcile(owner_id)
         try:
             storage_service.trim_idle(owner_id)
         except Exception:
@@ -1017,6 +1019,8 @@ def cancel_dataset_import(import_id: uuid.UUID, request: Request):
                 shutil.rmtree(stage)
     except (FileExistsError, ValueError) as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
+    if token:
+        request_storage_reconcile(owner_id)
     return {"status": "cancelled"}
 
 
@@ -1172,6 +1176,7 @@ def delete_dataset(dataset_name: str, request: Request):
             if record:
                 resource_repository.mark_dataset_deleted(record["id"], connection)
         removal.commit()
+        request_storage_reconcile(owner_id)
         return {"status": "success"}
     except HTTPException:
         if removal is not None:
@@ -1378,6 +1383,7 @@ def delete_task(task_id: str, request: Request):
             raise HTTPException(status_code=409, detail="Training task could not be deleted")
         if removal:
             removal.commit()
+            request_storage_reconcile(owner_id)
         return {"status": "success"}
     except (HTTPException, PublicError):
         if removal:
@@ -1418,6 +1424,7 @@ def delete_run(project_name: str, request: Request):
             removal = ReversibleDirectoryRemoval(project_dir).apply()
             resource_repository.delete_run_by_slug(owner_id, project_name)
         removal.commit()
+        request_storage_reconcile(owner_id)
         return {"status": "success"}
     except PublicError:
         if removal is not None:

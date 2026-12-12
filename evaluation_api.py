@@ -20,6 +20,7 @@ from model_catalog import get_catalog
 from resource_repository import resource_repository as registry
 from security_utils import ReversibleDirectoryRemoval, contained_path, validate_slug
 from settings import DATASET_DIR, RUNS_DIR
+from storage_reconciliation import request_storage_reconcile
 
 router = APIRouter(prefix='/api')
 
@@ -124,6 +125,7 @@ def delete_evaluation(evaluation_id: uuid.UUID, request: Request):
             connection.execute('delete from evaluations where id=%s and owner_user_id=%s', (evaluation_id, subject))
         if removal:
             removal.commit()
+            request_storage_reconcile(subject)
     except Exception:
         if removal:
             removal.rollback()

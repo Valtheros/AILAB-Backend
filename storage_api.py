@@ -24,21 +24,27 @@ def admin(request):
     require_enabled()
 
 
-def usage(subject):
+def usage(subject, *, refresh=False):
     result = ledger.usage(subject)
     with registry._connect() as c:
+        if refresh:
+            # Coalesce repeat clicks. A committed deletion invalidates even a fresh snapshot.
+            c.execute("""update storage_accounts set reconciled_at=null,updated_at=clock_timestamp()
+                where owner_user_id=%s and state='ready' and reconciled_at < now()-interval '15 seconds'""",
+                (subject,))
         row = c.execute('select breakdown,reconciled_at from storage_accounts where owner_user_id=%s', (subject,)).fetchone()
     ratio = result['usedBytes'] / result['limitBytes']
     return {**result, 'warning': 'full' if ratio >= 1 else 'critical' if ratio >= .95 else 'warning' if ratio >= .8 else None,
-            'breakdown': row['breakdown'], 'reconciledAt': row['reconciled_at']}
+            'breakdown': row['breakdown'] if row['reconciled_at'] else {}, 'reconciledAt': row['reconciled_at'],
+            'refreshPending': row['reconciled_at'] is None}
 
 
 @router.get('')
-def storage(request: Request):
+def storage(request: Request, refresh: bool = False):
     subject = owner(request)['id']
     require_enabled()
     ledger.prepare_account(subject)
-    return usage(subject)
+    return usage(subject, refresh=refresh)
 
 
 @router.get('/admin')

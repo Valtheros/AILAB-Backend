@@ -71,7 +71,13 @@ backfill, operator and writer verification have completed.
 - `/api/storage` reports kernel usage; `/api/storage/admin` permits admin-only
   quota changes. The account page and admin storage page use those endpoints.
   Category totals are dated snapshots refreshed by the CPU data worker, not
-  the authority for admission. They may lag actual usage by five minutes.
+  the authority for admission. Committed deletes invalidate the owner's snapshot
+  (`reconciled_at=null`); the data worker batches pending accounts on its next
+  pass (normally every five seconds when idle). A change to `updated_at` while
+  scanning prevents stale results from replacing the newer request.
+  `GET /api/storage?refresh=true` requests the same refresh for the signed-in
+  owner unless the snapshot is under 15 seconds old. While `refreshPending` is
+  true, poll without that flag. The five-minute sweep remains the fallback.
 
 ## Account lifecycle
 

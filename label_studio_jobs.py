@@ -4,7 +4,6 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
-import os
 import shutil
 import sys
 import time
@@ -28,6 +27,7 @@ from security_utils import contained_path, safe_extract_zip
 from settings import DATASET_DIR, REDIS_URL
 from api_errors import error_info
 from storage_service import RequestLease, check_storage_error, enabled, prepare, trim_idle, write_lease
+from storage_reconciliation import request_storage_reconcile
 
 logger = logging.getLogger(__name__)
 QUEUE = 'label_studio'
@@ -160,8 +160,8 @@ def finish_project_deletion(owner, remote_id, external_id):
                         then 'cancelled' else status end where owner_user_id=%s and project_id=%s""", params)
         c.execute('update label_studio_projects set deleted_at=now(),delete_requested_at=null where id=%s', (project['id'],))
     if enabled():
-        trim_idle(owner)
         request_storage_reconcile(owner)
+        trim_idle(owner)
     return len(ops)
 
 
@@ -336,7 +336,9 @@ def publish(op, project, stage):
 
 def accept_preview(owner, operation_id, discard=False):
     if discard:
-        return _accept_preview(owner, operation_id, True, None)
+        result = _accept_preview(owner, operation_id, True, None)
+        request_storage_reconcile(owner)
+        return result
     with write_lease(owner, 32 * 1024**2) as lease:
         return _accept_preview(owner, operation_id, discard, lease)
 
@@ -545,25 +547,9 @@ def cleanup_staged_uploads():
 
 
 def reconcile_owner_storage(owner_id: str):
+    # Keep the entry point for RQ jobs queued before the worker upgrade.
     from storage_reconciliation import reconcile
     reconcile(owner_id=owner_id)
-
-
-def request_storage_reconcile(owner_id: str):
-    from storage_service import enabled
-    if not enabled():
-        return
-    inventory_root = Path(os.environ.get('STORAGE_INVENTORY_ROOT', '/userdata-readonly'))
-    if inventory_root.is_dir():
-        reconcile_owner_storage(owner_id)
-        return
-    try:
-        q = Queue(QUEUE, connection=Redis.from_url(REDIS_URL, socket_connect_timeout=3, socket_timeout=5))
-        digest = hashlib.sha256(owner_id.encode('utf-8')).hexdigest()[:16]
-        q.enqueue('label_studio_jobs.reconcile_owner_storage', owner_id, job_id=f'reconcile-{digest}',
-                  job_timeout=300, result_ttl=300, failure_ttl=300)
-    except Exception:
-        logger.warning('Storage reconciliation after project delete will wait for periodic sweep.', exc_info=True)
 
 
 def run_periodic_maintenance(now, next_cleanup, next_index_cleanup, next_reconciliation,
@@ -603,6 +589,12 @@ def run_periodic_maintenance(now, next_cleanup, next_index_cleanup, next_reconci
         except Exception:
             logger.exception('Project or storage reconciliation failed; retrying with backoff.')
             next_reconciliation = now + 60
+    else:
+        # One walk for all pending accounts, including multiple deletes in one visit.
+        try:
+            reconcile_fn(requested_only=True)
+        except Exception:
+            logger.exception('Requested storage refresh failed; retrying on the next worker pass.')
     return next_cleanup, next_index_cleanup, next_reconciliation
 
 
