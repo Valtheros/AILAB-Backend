@@ -53,6 +53,11 @@ def release(owner_id, key):
                 raise
 
 
+def trim_idle(owner_id):
+    if enabled():
+        ledger.trim_idle(owner_id)
+
+
 def check_storage_error(exc):
     if isinstance(exc, OSError) and exc.errno in {errno.EDQUOT, errno.ENOSPC}:
         raise StorageReservationError('STORAGE_QUOTA_EXCEEDED',

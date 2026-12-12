@@ -75,6 +75,7 @@ def _append_f1_column(results_csv: Path) -> int:
     Returns the number of rows updated (0 when there is nothing to do).
     """
     import csv
+    import os
 
     if not results_csv.is_file():
         return 0
@@ -99,10 +100,18 @@ def _append_f1_column(results_csv: Path) -> int:
     # Keep F1 next to the precision/recall it is derived from.
     ordered = list(fieldnames)
     ordered.insert(ordered.index(RECALL_COLUMN) + 1, F1_COLUMN)
-    with results_csv.open("w", newline="", encoding="utf-8") as handle:
-        writer = csv.DictWriter(handle, fieldnames=ordered)
-        writer.writeheader()
-        writer.writerows(rows)
+    temp_csv = results_csv.with_name(f".{results_csv.name}.tmp-{os.getpid()}")
+    try:
+        with temp_csv.open("w", newline="", encoding="utf-8") as handle:
+            writer = csv.DictWriter(handle, fieldnames=ordered)
+            writer.writeheader()
+            writer.writerows(rows)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temp_csv, results_csv)
+    except Exception:
+        temp_csv.unlink(missing_ok=True)
+        raise
     return len(rows)
 
 

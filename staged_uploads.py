@@ -43,7 +43,7 @@ class StagedUploadStore:
         if not token or len(token) > 128 or any(character not in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_" for character in token):
             raise ValueError("Invalid upload token")
 
-    def cleanup(self, owner_id: str | None = None) -> None:
+    def cleanup(self, owner_id: str | None = None, active_token_hashes: set[str] | None = None) -> None:
         with self._lock:
             now = time.time()
             for root in self._roots(owner_id):
@@ -55,12 +55,28 @@ class StagedUploadStore:
                     manifest = self._read_manifest(item)
                     if not manifest or (owner_id is not None and manifest.get("owner_id") != owner_id):
                         continue
+                    token = str(manifest.get("token") or item.name)
+                    if active_token_hashes and hashlib.sha256(token.encode("ascii", errors="ignore")).hexdigest() in active_token_hashes:
+                        continue
                     try:
                         expired = float(manifest["expires_at"]) <= now
                     except (KeyError, TypeError, ValueError):
                         continue
                     if expired:
                         shutil.rmtree(item, ignore_errors=True)
+
+    def discard(self, token: str, owner_id: str) -> bool:
+        self._validate_token(token)
+        with self._lock:
+            for root in self._roots(owner_id):
+                candidate = contained_path(root, token)
+                if candidate.is_symlink() or not candidate.is_dir():
+                    continue
+                manifest = self._read_manifest(candidate)
+                if manifest.get("token") == token and manifest.get("owner_id") == owner_id:
+                    shutil.rmtree(candidate, ignore_errors=True)
+                    return True
+            return False
 
     def create(self, owner_id: str, dataset_name: str, extracted_dir: Path, profile: dict[str, Any]) -> dict[str, Any]:
         with self._lock:

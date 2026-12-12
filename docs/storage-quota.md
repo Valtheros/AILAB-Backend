@@ -141,11 +141,35 @@ files, before a 20 GiB hard limit can be enabled:
 - Files and database records from the older in-app Annotation system, even if
   the deployed UI now uses Label Studio.
 
-Map existing paths to owners using authoritative database records. A deleted
-Label Studio project can still have files on disk; retain and account for them
+Map existing paths to owners using authoritative database records. For legacy
+soft-deleted projects, files may remain on disk; retain and account for them
 until their ownership and cleanup policy are verified. Preserve unmatched,
 missing, shared, hard-linked or otherwise ambiguous paths for manual review.
 Never infer that a file is safe to delete from an absent UI entry alone.
+
+## Permanent Label Studio project deletion
+
+Deleting a Label Studio project in Project Settings uses **direct permanent
+deletion** (with typed project-name confirmation in Label Studio):
+
+- Deletion is blocked (`409 Conflict`) while the project has an active
+  `queued`/`running` Label Studio operation or an active upload lease.
+- Label Studio stages `media/upload/<ls_project_id>/` inside
+  `.ailab-project-deletions/`, deletes the project's `SnapshotImage`,
+  `Snapshot`, `ImageRecord`, `FileUpload`, `Workspace`, and `Project` records
+  transactionally (restoring staged media if commit fails), and removes the
+  staged directory after commit.
+- Label Studio then calls `POST /internal/label-studio/projects/{remote_id}/deleted`
+  on the AILAB backend, which validates ownership, guards against active
+  operations, idempotently marks `label_studio_projects.deleted_at`, cleans
+  unaccepted `.label-studio-previews`, `.label-studio-uploads`, and non-active
+  `WORK_DIR` entries for that project, and triggers `ledger.trim_idle` +
+  storage breakdown reconciliation.
+- Datasets already published back to `DATASET_DIR/.owners/...` (and downstream
+  training runs, evaluations, and Model Apps) are independent copies and are
+  **never** removed when a Label Studio project is deleted.
+- Existing legacy soft-deleted projects created prior to this change are left
+  untouched on disk and require explicit operator/user approval before cleanup.
 
 On the inspection date the database contained 27 datasets, 58 runs, seven
 active Label Studio projects, and one legacy Annotation project with 201 image

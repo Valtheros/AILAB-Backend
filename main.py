@@ -80,6 +80,7 @@ import model_api_service
 from model_app_api import management_router as model_apps_router, router as shared_apps_router
 import model_app_service
 from api_errors import PublicError, error_info
+import storage_service
 from storage_uploads import StorageUploadMiddleware
 
 
@@ -267,12 +268,12 @@ def _request_user_email(request: Request) -> str | None:
     return value.strip() if value and value.strip() else None
 
 
-def _require_request_user_id(request: Request) -> str:
+def _require_request_user_id(request: Request, connection=None) -> str:
     user_id = _request_user_id(request)
     if not user_id:
         raise HTTPException(status_code=401, detail="Authenticated user identity is required")
     try:
-        resource_repository.assert_active_user(user_id)
+        resource_repository.assert_active_user(user_id, connection=connection)
     except PermissionError as exc:
         raise HTTPException(status_code=403, detail=str(exc)) from exc
     return user_id
@@ -413,7 +414,7 @@ def _task_response(row: dict[str, Any], run: dict[str, Any] | None = None) -> di
         "seed": int(params.get("seed", 0)),
         "deviceSelection": str(params.get("_device_selection", "auto")),
         "execution": row.get('execution') or params.get('_execution') or {'mode': 'auto', 'gpuUuid': None},
-        "computeJob": compute.get_job(row['owner_user_id'], row['compute_job_id']) if row.get('compute_job_id') else None,
+        "computeJob": row["compute_job"] if "compute_job" in row else (compute.get_job(row['owner_user_id'], row['compute_job_id']) if row.get('compute_job_id') else None),
         "params": {key: value for key, value in params.items() if not key.startswith("_")},
         "runSlug": row.get("run_slug"),
         "jobId": row.get("rq_job_id"),
@@ -810,6 +811,7 @@ async def job_events(job_id: str, request: Request):
         snapshot["logs"] = initial_log
         snapshot["log_offset"] = log_offset
         previous_metrics = json.dumps(snapshot["metrics"], sort_keys=True)
+        has_non_empty_metrics = bool(snapshot["metrics"])
         previous_status = snapshot["status"]
         yield sse_event("snapshot", snapshot)
         if previous_status in TERMINAL_STATUSES:
@@ -821,16 +823,19 @@ async def job_events(job_id: str, request: Request):
             await asyncio.sleep(1)
             current = await asyncio.to_thread(training_service.get_job_snapshot, job_id)
             current_status = current["status"]
-            current_metrics = json.dumps(current["metrics"], sort_keys=True)
+            current_metrics_rows = current["metrics"]
+            current_metrics = json.dumps(current_metrics_rows, sort_keys=True)
             sent_event = False
 
             chunk, log_offset, replace = await asyncio.to_thread(training_service.read_job_log_chunk, job_id, log_offset)
             if chunk:
                 yield sse_event("log", {"text": chunk, "replace": replace})
                 sent_event = True
-            if current_metrics != previous_metrics:
-                yield sse_event("metrics", {"metrics": current["metrics"]})
+            if current_metrics != previous_metrics and (current_metrics_rows or not has_non_empty_metrics):
+                yield sse_event("metrics", {"metrics": current_metrics_rows})
                 previous_metrics = current_metrics
+                if current_metrics_rows:
+                    has_non_empty_metrics = True
                 sent_event = True
             if current_status != previous_status:
                 yield sse_event("status", {"status": current_status})
@@ -943,6 +948,32 @@ async def inspect_dataset_upload(request: Request, file: UploadFile = File(...))
     _require_request_user_id(request)
     result = await _inspect_uploaded_zip(request, file)
     return {"status": "success", **result}
+
+
+@app.delete("/api/datasets/staged-uploads/{token}")
+def discard_staged_upload(token: str, request: Request):
+    owner_id = _require_request_user_id(request)
+    try:
+        staged_uploads._validate_token(token)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="Invalid upload token") from exc
+    token_hash = hashlib.sha256(token.encode("ascii")).hexdigest()
+    with named_file_lock(DATASET_DIR, dataset_lock_name(owner_id, token_hash), "dataset import"):
+        if resource_repository.enabled:
+            with resource_repository._connect() as connection:
+                intent = connection.execute(
+                    "select id from dataset_import_intents where owner_user_id=%s and token_sha256=%s",
+                    (owner_id, token_hash),
+                ).fetchone()
+            if intent:
+                raise HTTPException(status_code=409, detail="Dataset import already exists for this upload.")
+        discarded = staged_uploads.discard(token, owner_id)
+    if discarded:
+        try:
+            storage_service.trim_idle(owner_id)
+        except Exception:
+            logging.getLogger(__name__).warning("Failed to trim storage after discarding staged upload for %s", owner_id, exc_info=True)
+    return {"ok": True, "discarded": discarded}
 
 
 def _import_by_id(owner_id: str, import_id: uuid.UUID):
@@ -1164,9 +1195,10 @@ def dataset_delete_impact(dataset_name: str, request: Request):
 
 @app.get("/api/tasks")
 def list_tasks(request: Request):
-    owner_id = _require_request_user_id(request)
-    runs = {run["id"]: run for run in training_service.list_runs(owner_id=owner_id)}
-    return {"tasks": [_task_response(row, runs.get(str(row["id"]))) for row in resource_repository.list_tasks(owner_id)]}
+    with resource_repository.session() as connection:
+        owner_id = _require_request_user_id(request, connection=connection)
+        rows = resource_repository.list_tasks(owner_id, connection=connection)
+    return {"tasks": [_task_response(row) for row in rows]}
 
 
 @app.post("/api/tasks", status_code=201)
@@ -1182,11 +1214,12 @@ def create_task(payload: TaskCreateRequest, request: Request):
 
 @app.get("/api/tasks/{task_id}")
 def get_task(task_id: str, request: Request):
-    owner_id = _require_request_user_id(request)
-    row = resource_repository.get_task(owner_id, task_id)
+    with resource_repository.session() as connection:
+        owner_id = _require_request_user_id(request, connection=connection)
+        row = resource_repository.get_task(owner_id, task_id, connection=connection)
     if not row:
         raise HTTPException(status_code=404, detail="Training task not found")
-    run = next((item for item in training_service.list_runs(owner_id=owner_id) if item["id"] == task_id), None)
+    run = training_service.get_run_artifacts(row)
     return _task_response(row, run)
 
 

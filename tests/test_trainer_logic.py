@@ -847,6 +847,44 @@ class TrainingServiceOwnershipTests(unittest.TestCase):
             )
             self.assertEqual(service._run_owner("existing_run"), "owner-a")
 
+    def test_get_job_snapshot_reads_owner_scoped_and_legacy_metrics_without_cross_user_leak(self):
+        from services import training_service as ts_module
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            service = self._service(root)
+            run_a = owner_run_path(service.runs_dir, "owner-a", "shared_run")
+            run_b = owner_run_path(service.runs_dir, "owner-b", "shared_run")
+            legacy = service.runs_dir / "legacy_run"
+            for run_dir, loss in ((run_a, "0.11"), (run_b, "0.88"), (legacy, "0.44")):
+                run_dir.mkdir(parents=True)
+                (run_dir / "results.csv").write_text(f"epoch,train/loss\n1,{loss}\n", encoding="utf-8")
+
+            records = {
+                "job-a": {"run_slug": "shared_run", "owner_user_id": "owner-a", "storage_path": str(run_a), "status": "running"},
+                "job-b": {"run_slug": "shared_run", "owner_user_id": "owner-b", "storage_path": str(run_b), "status": "running"},
+                "job-legacy": {"run_slug": "legacy_run", "owner_user_id": "owner-a", "storage_path": None, "status": "completed"},
+            }
+            with patch.object(ts_module.compute, "training_record", side_effect=lambda jid: records.get(jid)), \
+                 patch.object(service, "get_container_status", side_effect=lambda jid: "exited" if jid == "job-legacy" else "running"), \
+                 patch.object(service, "_job_log_path", return_value=None):
+                snap_a = service.get_job_snapshot("job-a")
+                snap_b = service.get_job_snapshot("job-b")
+                snap_legacy = service.get_job_snapshot("job-legacy")
+
+            self.assertEqual(snap_a["metrics"], [{"epoch": "1", "train/loss": "0.11"}])
+            self.assertEqual(snap_b["metrics"], [{"epoch": "1", "train/loss": "0.88"}])
+            self.assertEqual(snap_legacy["metrics"], [{"epoch": "1", "train/loss": "0.44"}])
+
+            service.redis = object()
+            fake_job = types.SimpleNamespace(meta={"project_name": "shared_run", "created_by": "owner-a"})
+            with patch.object(ts_module.compute, "training_record", return_value=None), \
+                 patch.object(ts_module, "Job", types.SimpleNamespace(fetch=lambda *_a, **_k: fake_job)), \
+                 patch.object(service, "get_container_status", return_value="running"), \
+                 patch.object(service, "_job_log_path", return_value=None):
+                snap_rq = service.get_job_snapshot("job-rq")
+            self.assertEqual(snap_rq["metrics"], [{"epoch": "1", "train/loss": "0.11"}])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -3,7 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from typing import Any, Iterator
 
@@ -34,6 +34,14 @@ class ResourceRepository:
         if not self.enabled:
             raise RuntimeError("DATABASE_URL and psycopg are required for the resource registry")
         return psycopg.connect(self.database_url, row_factory=dict_row, connect_timeout=3)
+
+    @contextmanager
+    def session(self) -> Iterator[Any | None]:
+        if not self.enabled:
+            yield None
+            return
+        with self._connect() as connection:
+            yield connection
 
     @staticmethod
     def _lock_key(value: str) -> int:
@@ -293,18 +301,61 @@ class ResourceRepository:
             ).fetchone()
             return dict(row)
 
-    def list_tasks(self, owner_id: str) -> list[dict[str, Any]]:
+    @staticmethod
+    def _hydrate_task_row(row: Any) -> dict[str, Any]:
+        item = dict(row)
+        cj_id = item.pop("cj_id", None)
+        cj_fields = {
+            "kind": item.pop("cj_kind", None),
+            "status": item.pop("cj_status", None),
+            "mode": item.pop("cj_mode", None),
+            "requested_gpu_uuid": item.pop("cj_requested_gpu_uuid", None),
+            "assigned_gpu_uuid": item.pop("cj_assigned_gpu_uuid", None),
+            "gpu_name": item.pop("cj_gpu_name", None),
+            "queue_reason": item.pop("cj_queue_reason", None),
+            "error_code": item.pop("cj_error_code", None),
+            "error_message": item.pop("cj_error_message", None),
+            "progress_current": item.pop("cj_progress_current", 0),
+            "progress_total": item.pop("cj_progress_total", 0),
+            "created_at": item.pop("cj_created_at", None),
+            "started_at": item.pop("cj_started_at", None),
+            "finished_at": item.pop("cj_finished_at", None),
+        }
+        input_name = item.pop("cj_input_name", None)
+        input_bytes = item.pop("cj_input_bytes", None)
+        if cj_id is not None:
+            from compute_repository import public_job
+
+            cj_fields["id"] = cj_id
+            cj_fields["payload"] = {"input_name": input_name, "input_bytes": input_bytes}
+            item["compute_job"] = public_job(cj_fields)
+        else:
+            item["compute_job"] = None
+        return item
+
+    _TASK_SELECT = """select t.*,d.version as dataset_version,d.status as dataset_status,c.name as dataset_collection_name,
+        j.id as cj_id,j.kind as cj_kind,j.status as cj_status,j.mode as cj_mode,
+        j.requested_gpu_uuid as cj_requested_gpu_uuid,j.assigned_gpu_uuid as cj_assigned_gpu_uuid,
+        g.name as cj_gpu_name,j.queue_reason as cj_queue_reason,j.error_code as cj_error_code,
+        j.error_message as cj_error_message,j.progress_current as cj_progress_current,
+        j.progress_total as cj_progress_total,j.payload->>'input_name' as cj_input_name,
+        j.payload->'input_bytes' as cj_input_bytes,j.created_at as cj_created_at,
+        j.started_at as cj_started_at,j.finished_at as cj_finished_at
+        from training_tasks t
+        left join datasets d on d.id=t.dataset_id and d.owner_user_id=t.owner_user_id
+        left join dataset_collections c on c.id=d.collection_id and c.owner_user_id=t.owner_user_id
+        left join compute_jobs j on j.id=t.compute_job_id and j.owner_user_id=t.owner_user_id and not j.is_model_app
+        left join gpu_devices g on g.uuid=j.assigned_gpu_uuid"""
+
+    def list_tasks(self, owner_id: str, connection=None) -> list[dict[str, Any]]:
         if not self.enabled:
             return []
-        with self._connect() as connection:
-            rows = connection.execute(
-                """select t.*,d.version as dataset_version,d.status as dataset_status,c.name as dataset_collection_name
-                   from training_tasks t left join datasets d on d.id=t.dataset_id and d.owner_user_id=t.owner_user_id
-                   left join dataset_collections c on c.id=d.collection_id and c.owner_user_id=t.owner_user_id
-                   where t.owner_user_id=%s order by t.updated_at desc""",
+        with (self._connect() if connection is None else nullcontext(connection)) as active_connection:
+            rows = active_connection.execute(
+                f"{self._TASK_SELECT} where t.owner_user_id=%s order by t.updated_at desc",
                 (owner_id,),
             ).fetchall()
-            return [dict(row) for row in rows]
+            return [self._hydrate_task_row(row) for row in rows]
 
     def get_task(self, owner_id: str, task_id: Any, connection=None, *, for_update: bool = False) -> dict[str, Any] | None:
         if not self.enabled:
@@ -314,13 +365,10 @@ class ResourceRepository:
         try:
             suffix = " for update of t" if for_update else ""
             row = connection.execute(
-                f"""select t.*,d.version as dataset_version,d.status as dataset_status,c.name as dataset_collection_name
-                    from training_tasks t left join datasets d on d.id=t.dataset_id and d.owner_user_id=t.owner_user_id
-                    left join dataset_collections c on c.id=d.collection_id and c.owner_user_id=t.owner_user_id
-                    where t.owner_user_id=%s and t.id=%s{suffix}""",
+                f"{self._TASK_SELECT} where t.owner_user_id=%s and t.id=%s{suffix}",
                 (owner_id, task_id),
             ).fetchone()
-            return dict(row) if row else None
+            return self._hydrate_task_row(row) if row else None
         finally:
             if owned:
                 connection.close()
@@ -479,11 +527,11 @@ class ResourceRepository:
                 (status, error_detail, status, ["completed", "failed", "stopped", "cancelled"], run_id),
             )
 
-    def assert_active_user(self, user_id: str) -> None:
+    def assert_active_user(self, user_id: str, connection=None) -> None:
         if not self.enabled:
             return
-        with self._connect() as connection:
-            row = connection.execute(
+        with (self._connect() if connection is None else nullcontext(connection)) as active_connection:
+            row = active_connection.execute(
                 'select id,"emailVerified",banned from "user" where id = %s', (user_id,)
             ).fetchone()
             if not row or not row.get("emailVerified") or row.get("banned"):

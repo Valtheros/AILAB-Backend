@@ -216,16 +216,50 @@ class QueueDurabilityTests(unittest.TestCase):
 
     def test_periodic_maintenance_isolates_failures_and_updates_timers_independently(self):
         called = []
-        next_cleanup, next_index, next_reconcile = jobs.run_periodic_maintenance(
-            1000.0, 0.0, 0.0, 0.0,
-            cleanup_fn=lambda: (_ for _ in ()).throw(RuntimeError('cleanup boom')),
-            cleanup_indexes_fn=lambda: called.append('indexes'),
-            reconcile_fn=lambda: called.append('reconcile'),
-        )
-        self.assertEqual(called, ['indexes', 'reconcile'])
-        self.assertEqual(next_cleanup, 1060.0)
-        self.assertEqual(next_index, 4600.0)
-        self.assertEqual(next_reconcile, 1300.0)
+        with patch.object(jobs, '_NEXT_STAGED_CLEANUP', 0.0):
+            next_cleanup, next_index, next_reconcile = jobs.run_periodic_maintenance(
+                1000.0, 0.0, 0.0, 0.0,
+                cleanup_fn=lambda: (_ for _ in ()).throw(RuntimeError('cleanup boom')),
+                cleanup_indexes_fn=lambda: called.append('indexes'),
+                reconcile_fn=lambda: called.append('reconcile'),
+                cleanup_staged_fn=lambda: called.append('staged'),
+            )
+            self.assertEqual(called, ['staged', 'indexes', 'reconcile'])
+            self.assertEqual(next_cleanup, 1060.0)
+            self.assertEqual(next_index, 4600.0)
+            self.assertEqual(next_reconcile, 1300.0)
+            self.assertEqual(jobs._NEXT_STAGED_CLEANUP, 1600.0)
+
+    def test_cleanup_staged_uploads_skips_pending_import_intent_hashes(self):
+        import hashlib
+        import json
+        from staged_uploads import StagedUploadStore
+
+        with tempfile.TemporaryDirectory() as folder:
+            datasets = Path(folder) / 'datasets'
+            scratch = Path(folder) / 'scratch'
+            for name in ('keep', 'drop'):
+                (scratch / name / 'train' / 'cat').mkdir(parents=True)
+                (scratch / name / 'train' / 'cat' / 'img.jpg').write_bytes(b'img')
+            store = StagedUploadStore(datasets)
+            keep_token = store.create('alice', 'keep', scratch / 'keep', {})['token']
+            drop_token = store.create('alice', 'drop', scratch / 'drop', {})['token']
+            for token in (keep_token, drop_token):
+                manifest_path = store.owner_root('alice') / token / 'manifest.json'
+                data = json.loads(manifest_path.read_text(encoding='utf-8'))
+                data['expires_at'] = 0
+                manifest_path.write_text(json.dumps(data), encoding='utf-8')
+
+            keep_hash = hashlib.sha256(keep_token.encode('ascii')).hexdigest()
+            context = MagicMock()
+            context.__enter__.return_value.execute.return_value.fetchall.return_value = [{'token_sha256': keep_hash}]
+            with patch.object(jobs, 'DATASET_DIR', datasets), \
+                 patch.object(type(jobs.registry), 'enabled', new_callable=unittest.mock.PropertyMock, return_value=True), \
+                 patch.object(jobs.registry, '_connect', return_value=context):
+                jobs.cleanup_staged_uploads()
+
+            self.assertTrue((store.owner_root('alice') / keep_token).is_dir())
+            self.assertFalse((store.owner_root('alice') / drop_token).exists())
 
     def test_run_cancels_queued_operation_when_user_is_banned(self):
         context = MagicMock()

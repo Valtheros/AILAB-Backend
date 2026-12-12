@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import json
 import uuid
+import logging
 import os
+import shutil
 import tempfile
 import hmac
 import anyio
@@ -11,7 +13,7 @@ import stat
 from pathlib import Path
 from typing import Literal
 
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, Body, HTTPException, Request
 from starlette.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse
 from fastapi.routing import APIRoute
@@ -144,6 +146,88 @@ def studio_operations(remote_id: int, request: Request):
         project_id = project['id']
         rows = c.execute('select * from label_studio_operations where project_id=%s and owner_user_id=%s order by created_at desc limit 5', (project_id, user['id'])).fetchall()
     return {'operations': [jobs.public_operation(r) for r in rows]}
+
+
+class ProjectDeletedInput(BaseModel):
+    owner_user_id: str | None = None
+    ls_project_id: StrictInt | None = None
+    external_id: uuid.UUID | None = None
+    permanent: bool = True
+
+
+@internal_router.post('/projects/{remote_id}/deleted')
+def studio_project_deleted(remote_id: int, request: Request, body: ProjectDeletedInput | None = Body(default=None)):
+    user = bridge_owner(request)
+    raw_header = request.headers.get('x-label-project')
+    if raw_header:
+        try:
+            header_item = json.loads(raw_header)
+        except ValueError as exc:
+            raise HTTPException(400, 'Invalid project metadata.') from exc
+        if not isinstance(header_item, dict):
+            raise HTTPException(400, 'Invalid project metadata.')
+        if header_item.get('id') is not None and header_item.get('id') != remote_id:
+            raise HTTPException(400, 'Project mismatch.')
+    if body and body.owner_user_id is not None and body.owner_user_id != user['id']:
+        raise HTTPException(403, 'Project owner mismatch.')
+    if body and body.ls_project_id is not None and body.ls_project_id != remote_id:
+        raise HTTPException(400, 'Project mismatch.')
+
+    ops = []
+    with registry._connect() as c:
+        c.execute('select pg_advisory_xact_lock(%s)', (registry._lock_key('user-resources:' + user['id']),))
+        projects = c.execute(
+            'select id from label_studio_projects where owner_user_id=%s and ls_project_id=%s for update',
+            (user['id'], remote_id),
+        ).fetchall()
+        if not projects and body and body.external_id:
+            projects = c.execute(
+                'select id from label_studio_projects where owner_user_id=%s and id=%s for update',
+                (user['id'], body.external_id),
+            ).fetchall()
+        if projects:
+            project_ids = [row['id'] for row in projects]
+            if c.execute(
+                "select 1 from label_studio_operations where owner_user_id=%s and project_id=any(%s) and status in ('queued','running') limit 1",
+                (user['id'], project_ids),
+            ).fetchone():
+                raise HTTPException(409, 'Cancel or finish active Label Studio operations before deleting this project.')
+            c.execute(
+                'update label_studio_projects set deleted_at=coalesce(deleted_at,now()) where owner_user_id=%s and id=any(%s)',
+                (user['id'], project_ids),
+            )
+            ops = c.execute(
+                "select id,preview_only,upload_path,result from label_studio_operations where owner_user_id=%s and project_id=any(%s) and status not in ('queued','running')",
+                (user['id'], project_ids),
+            ).fetchall()
+            c.execute(
+                "update label_studio_operations set snapshot_id=null,upload_path=null where owner_user_id=%s and project_id=any(%s) and status not in ('queued','running')",
+                (user['id'], project_ids),
+            )
+
+    uploads_root = contained_path(DATASET_DIR, '.label-studio-uploads')
+    previews_root = contained_path(DATASET_DIR, '.label-studio-previews')
+    for op in ops:
+        if op.get('upload_path'):
+            try:
+                contained_path(uploads_root, Path(op['upload_path'])).unlink(missing_ok=True)
+            except (OSError, ValueError):
+                logging.getLogger(__name__).warning('Failed cleaning Label Studio upload %s', op['upload_path'], exc_info=True)
+        op_id = str(op['id'])
+        work_path = contained_path(jobs.WORK_DIR, op_id)
+        if work_path.exists():
+            shutil.rmtree(work_path, ignore_errors=True)
+        result = op.get('result') if isinstance(op.get('result'), dict) else {}
+        if op.get('preview_only') and not result.get('accepted'):
+            preview_path = contained_path(previews_root, op_id)
+            if preview_path.exists():
+                shutil.rmtree(preview_path, ignore_errors=True)
+
+    if enabled():
+        ledger.trim_idle(user['id'])
+        jobs.request_storage_reconcile(user['id'])
+
+    return {'deleted': True, 'cleanedOperations': len(ops)}
 
 
 @internal_router.post('/projects/{remote_id}/operations/{operation_id}/{action}')

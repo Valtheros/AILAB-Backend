@@ -477,8 +477,49 @@ def cleanup():
             logger.warning('Label Studio cleanup failed for operation %s; continuing.', row['id'], exc_info=True)
 
 
+_NEXT_STAGED_CLEANUP = 0.0
+
+
+def cleanup_staged_uploads():
+    if not DATASET_DIR.exists():
+        return
+    active_hashes: set[str] | None = None
+    if registry.enabled:
+        with registry._connect() as connection:
+            rows = connection.execute(
+                "select token_sha256 from dataset_import_intents where status='pending'"
+            ).fetchall()
+            active_hashes = {str(row['token_sha256']) for row in rows if row.get('token_sha256')}
+    from staged_uploads import StagedUploadStore
+    StagedUploadStore(DATASET_DIR).cleanup(active_token_hashes=active_hashes)
+
+
+def reconcile_owner_storage(owner_id: str):
+    from storage_reconciliation import reconcile
+    reconcile(owner_id=owner_id)
+
+
+def request_storage_reconcile(owner_id: str):
+    from storage_service import enabled
+    if not enabled():
+        return
+    inventory_root = Path(os.environ.get('STORAGE_INVENTORY_ROOT', '/userdata-readonly'))
+    if inventory_root.is_dir():
+        reconcile_owner_storage(owner_id)
+        return
+    try:
+        q = Queue(QUEUE, connection=Redis.from_url(REDIS_URL, socket_connect_timeout=3, socket_timeout=5))
+        digest = hashlib.sha256(owner_id.encode('utf-8')).hexdigest()[:16]
+        q.enqueue('label_studio_jobs.reconcile_owner_storage', owner_id, job_id=f'reconcile-{digest}',
+                  job_timeout=300, result_ttl=300, failure_ttl=300)
+    except Exception:
+        logger.warning('Storage reconciliation after project delete will wait for periodic sweep.', exc_info=True)
+
+
 def run_periodic_maintenance(now, next_cleanup, next_index_cleanup, next_reconciliation,
-                             *, cleanup_fn=cleanup, cleanup_indexes_fn=None, reconcile_fn=None):
+                             *, cleanup_fn=cleanup, cleanup_indexes_fn=None, reconcile_fn=None,
+                             cleanup_staged_fn=cleanup_staged_uploads):
+    global _NEXT_STAGED_CLEANUP
     if cleanup_indexes_fn is None:
         from dataset_index_jobs import cleanup as cleanup_indexes_fn
     if reconcile_fn is None:
@@ -490,6 +531,13 @@ def run_periodic_maintenance(now, next_cleanup, next_index_cleanup, next_reconci
         except Exception:
             logger.exception('Label Studio cleanup failed; retrying with backoff.')
             next_cleanup = now + 60
+    if now >= _NEXT_STAGED_CLEANUP:
+        try:
+            cleanup_staged_fn()
+            _NEXT_STAGED_CLEANUP = now + 600
+        except Exception:
+            logger.exception('Staged upload cleanup failed; retrying with backoff.')
+            _NEXT_STAGED_CLEANUP = now + 60
     if now >= next_index_cleanup:
         try:
             cleanup_indexes_fn()

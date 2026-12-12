@@ -321,6 +321,25 @@ class DatasetVersionIntegrationTests(unittest.TestCase):
             project = connection.execute('select reserved_version from label_studio_projects where id=%s', (project_id,)).fetchone()
         self.assertEqual(project['reserved_version'], 4)
 
+    def test_discard_staged_upload_frees_slot_and_protects_pending_imports(self):
+        for idx in range(10):
+            token = self.stage(colour=idx + 1)
+            res = main.discard_staged_upload(token, self.request())
+            self.assertEqual(res, {'ok': True, 'discarded': True})
+            self.assertEqual(main.discard_staged_upload(token, self.request()), {'ok': True, 'discarded': False})
+
+        # Pending interrupted import intent cannot be deleted via staged-uploads endpoint.
+        token = self.stage()
+        with patch.object(main, '_write_dataset_metadata', side_effect=OSError('disk unavailable')):
+            with self.assertRaises(OSError):
+                main.import_dataset(main.StagedImportRequest(uploadToken=token), self.request())
+        with self.assertRaises(main.HTTPException) as conflict:
+            main.discard_staged_upload(token, self.request())
+        self.assertEqual(conflict.exception.status_code, 409)
+        pending, = main.list_datasets(self.request(), True)['pendingImports']
+        resumed = main.import_dataset(main.StagedImportRequest(importId=pending['id']), self.request())
+        self.assertEqual(resumed['version'], 1)
+
 
 if __name__ == '__main__':
     unittest.main()
