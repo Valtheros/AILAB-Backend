@@ -2,15 +2,18 @@ from __future__ import annotations
 
 import json
 import hashlib
+import logging
 import secrets
 import shutil
 import threading
 import time
+from contextlib import ExitStack
 from pathlib import Path
 from typing import Any
 
-from dataset_storage import owner_dataset_root
-from security_utils import contained_path
+from dataset_storage import dataset_lock_name, owner_dataset_root
+from resource_repository import resource_repository as registry
+from security_utils import contained_path, named_file_lock
 
 
 STAGED_UPLOAD_TTL_SECONDS = 30 * 60
@@ -43,8 +46,9 @@ class StagedUploadStore:
         if not token or len(token) > 128 or any(character not in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_" for character in token):
             raise ValueError("Invalid upload token")
 
-    def cleanup(self, owner_id: str | None = None, active_token_hashes: set[str] | None = None) -> None:
-        with self._lock:
+    def cleanup(self, owner_id: str | None = None) -> None:
+        with self._lock, ExitStack() as resources:
+            connection = None
             now = time.time()
             for root in self._roots(owner_id):
                 if not root.is_dir():
@@ -55,15 +59,42 @@ class StagedUploadStore:
                     manifest = self._read_manifest(item)
                     if not manifest or (owner_id is not None and manifest.get("owner_id") != owner_id):
                         continue
-                    token = str(manifest.get("token") or item.name)
-                    if active_token_hashes and hashlib.sha256(token.encode("ascii", errors="ignore")).hexdigest() in active_token_hashes:
+                    owner = manifest.get("owner_id")
+                    if not isinstance(owner, str) or not owner or manifest.get("token", item.name) != item.name:
                         continue
                     try:
                         expired = float(manifest["expires_at"]) <= now
                     except (KeyError, TypeError, ValueError):
                         continue
-                    if expired:
-                        shutil.rmtree(item, ignore_errors=True)
+                    if not expired:
+                        continue
+                    # An import may have committed its intent but not yet renamed the stage.
+                    digest = hashlib.sha256(item.name.encode()).hexdigest()
+                    try:
+                        with named_file_lock(self.dataset_root, dataset_lock_name(owner, digest), "dataset import"):
+                            if registry.enabled:
+                                if connection is None:
+                                    connection = resources.enter_context(registry._connect())
+                                    connection.autocommit = True
+                                if connection.execute(
+                                    "select 1 from dataset_import_intents where owner_user_id=%s and token_sha256=%s and status='pending'",
+                                    (owner, digest),
+                                ).fetchone():
+                                    continue
+                            if item.is_dir():
+                                self._remove_stage(item)
+                    except FileExistsError:
+                        continue
+                    except OSError:
+                        logging.getLogger(__name__).warning("Could not remove expired upload", exc_info=True)
+
+    @staticmethod
+    def _remove_stage(stage: Path) -> None:
+        # Keep the ownership manifest available for a retry if deleting the dataset fails.
+        data = stage / "dataset"
+        if data.exists():
+            shutil.rmtree(data)
+        shutil.rmtree(stage)
 
     def discard(self, token: str, owner_id: str) -> bool:
         self._validate_token(token)
@@ -74,7 +105,7 @@ class StagedUploadStore:
                     continue
                 manifest = self._read_manifest(candidate)
                 if manifest.get("token") == token and manifest.get("owner_id") == owner_id:
-                    shutil.rmtree(candidate, ignore_errors=True)
+                    self._remove_stage(candidate)
                     return True
             return False
 
@@ -106,7 +137,7 @@ class StagedUploadStore:
             (stage_dir / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
             return manifest
 
-    def peek(self, token: str, owner_id: str) -> tuple[dict[str, Any], Path, Path]:
+    def peek(self, token: str, owner_id: str, *, reserved: bool = False) -> tuple[dict[str, Any], Path, Path]:
         self._validate_token(token)
         stage_dir = None
         manifest = {}
@@ -118,19 +149,17 @@ class StagedUploadStore:
                 break
         if stage_dir is None:
             raise FileNotFoundError("Pending upload was not found")
-        if float(manifest.get("expires_at", 0)) <= time.time():
-            shutil.rmtree(stage_dir, ignore_errors=True)
+        if not reserved and float(manifest.get("expires_at", 0)) <= time.time():
             raise ValueError("Pending upload has expired. Upload the ZIP again.")
         dataset_dir = contained_path(stage_dir, "dataset")
         if not dataset_dir.is_dir():
             raise FileNotFoundError("Pending upload data was not found")
         if manifest.get("fingerprint") != self._fingerprint(dataset_dir):
-            shutil.rmtree(stage_dir, ignore_errors=True)
             raise ValueError("Pending upload changed after inspection. Upload the ZIP again.")
         return manifest, dataset_dir, stage_dir
 
-    def consume(self, token: str, owner_id: str) -> tuple[dict[str, Any], Path, Path]:
-        manifest, _dataset_dir, stage_dir = self.peek(token, owner_id)
+    def consume(self, token: str, owner_id: str, *, reserved: bool = False) -> tuple[dict[str, Any], Path, Path]:
+        manifest, _dataset_dir, stage_dir = self.peek(token, owner_id, reserved=reserved)
         consuming_dir = contained_path(stage_dir.parent, f".consuming-{token}")
         try:
             stage_dir.replace(consuming_dir)

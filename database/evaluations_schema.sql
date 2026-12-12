@@ -41,6 +41,11 @@ create table if not exists evaluation_images (
 );
 alter table evaluation_images add column if not exists fp_count integer not null default 0;
 alter table evaluation_images add column if not exists fn_count integer not null default 0;
+alter table evaluation_images add column if not exists detection_summary jsonb;
+create index if not exists evaluation_images_bad_boxes on evaluation_images(evaluation_id,ordinal)
+  where detection_summary->>'boxOutcome'='incorrect';
+create index if not exists evaluation_images_bad_masks on evaluation_images(evaluation_id,ordinal)
+  where detection_summary->>'maskOutcome'='incorrect';
 create index if not exists evaluation_images_outcome on evaluation_images(evaluation_id,outcome,ordinal);
 create index if not exists evaluation_images_score on evaluation_images(evaluation_id,score,ordinal);
 

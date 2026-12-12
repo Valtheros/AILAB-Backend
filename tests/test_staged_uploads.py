@@ -6,8 +6,9 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from security_utils import named_file_lock
 
-from dataset_storage import owner_dataset_root
+from dataset_storage import dataset_lock_name, owner_dataset_root
 from staged_uploads import MAX_STAGED_UPLOADS_PER_USER, StagedUploadStore
 
 
@@ -121,7 +122,7 @@ class StagedUploadTests(unittest.TestCase):
             self.assertFalse(store.discard(tokens[1], "alice"))
             self.assertTrue(consuming_dir.is_dir())
 
-    def test_cleanup_preserves_active_import_tokens_even_when_expired(self):
+    def test_cleanup_preserves_upload_under_import_lock_even_when_expired(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             datasets = root / "datasets"
@@ -136,8 +137,9 @@ class StagedUploadTests(unittest.TestCase):
                 data["expires_at"] = 0
                 manifest_path.write_text(json.dumps(data), encoding="utf-8")
 
-            active_hashes = {hashlib.sha256(protected.encode("ascii")).hexdigest()}
-            store.cleanup(active_token_hashes=active_hashes)
+            digest = hashlib.sha256(protected.encode("ascii")).hexdigest()
+            with named_file_lock(datasets, dataset_lock_name("alice", digest)):
+                store.cleanup()
 
             self.assertTrue((store.owner_root("alice") / protected).is_dir())
             self.assertFalse((store.owner_root("alice") / expired).exists())

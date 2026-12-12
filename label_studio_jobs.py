@@ -27,7 +27,7 @@ from resource_repository import resource_repository as registry
 from security_utils import contained_path, safe_extract_zip
 from settings import DATASET_DIR, REDIS_URL
 from api_errors import error_info
-from storage_service import RequestLease, check_storage_error, enabled, prepare, write_lease
+from storage_service import RequestLease, check_storage_error, enabled, prepare, trim_idle, write_lease
 
 logger = logging.getLogger(__name__)
 QUEUE = 'label_studio'
@@ -78,7 +78,7 @@ def create(owner, project_id, kind, upload_path=None, *, preview_only=False, ope
     with registry._connect() as c:
         if not c.execute('select 1 from "user" where id=%s and not coalesce(banned,false) for update', (owner,)).fetchone():
             raise ValueError('This account is disabled.')
-        project = c.execute('select * from label_studio_projects where owner_user_id=%s and id=%s and deleted_at is null for update', (owner, project_id)).fetchone()
+        project = c.execute('select * from label_studio_projects where owner_user_id=%s and id=%s and deleted_at is null and delete_requested_at is null for update', (owner, project_id)).fetchone()
         if not project:
             raise FileNotFoundError('Project not found.')
         if operation_id:
@@ -107,7 +107,7 @@ def retry(owner, operation_id):
         reference = c.execute('select project_id from label_studio_operations where id=%s and owner_user_id=%s', (operation_id, owner)).fetchone()
         if not reference:
             raise FileNotFoundError('Operation not found.')
-        project = c.execute('select id from label_studio_projects where id=%s and deleted_at is null for update', (reference['project_id'],)).fetchone()
+        project = c.execute('select id from label_studio_projects where id=%s and owner_user_id=%s and deleted_at is null and delete_requested_at is null for update', (reference['project_id'], owner)).fetchone()
         if not project:
             raise FileNotFoundError('Project was removed.')
         row = c.execute('select * from label_studio_operations where id=%s and owner_user_id=%s for update', (operation_id, owner)).fetchone()
@@ -128,6 +128,60 @@ def cancel(owner, operation_id):
     with registry._connect() as c:
         c.execute("update label_studio_operations set cancel_requested=true,status=case when status='queued' then 'cancelled' else status end,updated_at=now() where id=%s and owner_user_id=%s and status in ('queued','running')", (operation_id, owner))
     return operation(owner, operation_id)
+
+
+def finish_project_deletion(owner, remote_id, external_id):
+    with registry._connect() as c:
+        project = c.execute("""select id,deleted_at,delete_requested_at from label_studio_projects
+            where owner_user_id=%s and ls_project_id=%s for update""", (owner, remote_id)).fetchone()
+        if not project or project['deleted_at']:
+            return 0
+        if project['id'] != external_id or not project['delete_requested_at']:
+            raise FileExistsError('No matching deletion request for this project.')
+        params = (owner, project['id'])
+        ops = c.execute("""select id,status,preview_only,upload_path,result from label_studio_operations
+                           where owner_user_id=%s and project_id=%s for update""", params).fetchall()
+        if any(op['status'] in ('queued', 'running') for op in ops):
+            raise FileExistsError('Wait for active Label Studio operations to finish.')
+
+        # Keep paths and the pending marker until cleanup succeeds. Retries skip missing files.
+        for op in ops:
+            if op['upload_path']:
+                contained_path(DATASET_DIR / '.label-studio-uploads', op['upload_path']).unlink(missing_ok=True)
+            roots = [WORK_DIR]
+            if op['preview_only'] and not op['result'].get('accepted'):
+                roots.append(DATASET_DIR / '.label-studio-previews')
+            for root in roots:
+                path = contained_path(root, str(op['id']))
+                if path.exists():
+                    shutil.rmtree(path)
+        c.execute("""update label_studio_operations set snapshot_id=null,upload_path=null,
+            status=case when preview_only and status='completed' and not coalesce((result->>'accepted')::boolean,false)
+                        then 'cancelled' else status end where owner_user_id=%s and project_id=%s""", params)
+        c.execute('update label_studio_projects set deleted_at=now(),delete_requested_at=null where id=%s', (project['id'],))
+    if enabled():
+        trim_idle(owner)
+        request_storage_reconcile(owner)
+    return len(ops)
+
+
+def reconcile_project_deletions():
+    with registry._connect() as c:
+        rows = c.execute("""select id,owner_user_id,ls_project_id,delete_requested_at from label_studio_projects
+            where delete_requested_at < now()-interval '1 minute' and deleted_at is null""").fetchall()
+    for row in rows:
+        owner, remote = row['owner_user_id'], row['ls_project_id']
+        try:
+            state = bridge(owner, 'finish-project-deletion', {'project': remote, 'external_id': str(row['id'])})
+            if state.get('deleted') is True:
+                finish_project_deletion(owner, remote, row['id'])
+            elif state.get('deleted') is False:
+                # Label Studio rolled back. Never unlock a newer deletion attempt.
+                with registry._connect() as c:
+                    c.execute("""update label_studio_projects set delete_requested_at=null
+                                 where id=%s and delete_requested_at=%s""", (row['id'], row['delete_requested_at']))
+        except Exception:
+            logger.exception('Retrying project deletion on next sweep: %s', row['id'])
 
 
 def delete_account_data(owner):
@@ -289,7 +343,10 @@ def accept_preview(owner, operation_id, discard=False):
 
 def _accept_preview(owner, operation_id, discard, lease):
     with registry._connect() as c:
-        op = c.execute('select * from label_studio_operations where id=%s and owner_user_id=%s for update', (operation_id, owner)).fetchone()
+        op = c.execute("""select o.* from label_studio_operations o join label_studio_projects p
+            on p.id=o.project_id and p.owner_user_id=o.owner_user_id where o.id=%s and o.owner_user_id=%s
+            and p.deleted_at is null and p.delete_requested_at is null for update of o for no key update of p""",
+            (operation_id, owner)).fetchone()
         if not op or not op['preview_only']:
             raise FileNotFoundError('Preview not found.')
         if op['result'].get('accepted'):
@@ -483,15 +540,8 @@ _NEXT_STAGED_CLEANUP = 0.0
 def cleanup_staged_uploads():
     if not DATASET_DIR.exists():
         return
-    active_hashes: set[str] | None = None
-    if registry.enabled:
-        with registry._connect() as connection:
-            rows = connection.execute(
-                "select token_sha256 from dataset_import_intents where status='pending'"
-            ).fetchall()
-            active_hashes = {str(row['token_sha256']) for row in rows if row.get('token_sha256')}
     from staged_uploads import StagedUploadStore
-    StagedUploadStore(DATASET_DIR).cleanup(active_token_hashes=active_hashes)
+    StagedUploadStore(DATASET_DIR).cleanup()
 
 
 def reconcile_owner_storage(owner_id: str):
@@ -547,10 +597,11 @@ def run_periodic_maintenance(now, next_cleanup, next_index_cleanup, next_reconci
             next_index_cleanup = now + 60
     if now >= next_reconciliation:
         try:
+            reconcile_project_deletions()
             reconcile_fn()
             next_reconciliation = now + 300
         except Exception:
-            logger.exception('Storage reconciliation failed; retrying with backoff.')
+            logger.exception('Project or storage reconciliation failed; retrying with backoff.')
             next_reconciliation = now + 60
     return next_cleanup, next_index_cleanup, next_reconciliation
 

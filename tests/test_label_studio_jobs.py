@@ -216,7 +216,8 @@ class QueueDurabilityTests(unittest.TestCase):
 
     def test_periodic_maintenance_isolates_failures_and_updates_timers_independently(self):
         called = []
-        with patch.object(jobs, '_NEXT_STAGED_CLEANUP', 0.0):
+        with patch.object(jobs, '_NEXT_STAGED_CLEANUP', 0.0), \
+             patch.object(jobs, 'reconcile_project_deletions', side_effect=lambda: called.append('deletions')):
             next_cleanup, next_index, next_reconcile = jobs.run_periodic_maintenance(
                 1000.0, 0.0, 0.0, 0.0,
                 cleanup_fn=lambda: (_ for _ in ()).throw(RuntimeError('cleanup boom')),
@@ -224,7 +225,7 @@ class QueueDurabilityTests(unittest.TestCase):
                 reconcile_fn=lambda: called.append('reconcile'),
                 cleanup_staged_fn=lambda: called.append('staged'),
             )
-            self.assertEqual(called, ['staged', 'indexes', 'reconcile'])
+            self.assertEqual(called, ['staged', 'indexes', 'deletions', 'reconcile'])
             self.assertEqual(next_cleanup, 1060.0)
             self.assertEqual(next_index, 4600.0)
             self.assertEqual(next_reconcile, 1300.0)
@@ -252,7 +253,10 @@ class QueueDurabilityTests(unittest.TestCase):
 
             keep_hash = hashlib.sha256(keep_token.encode('ascii')).hexdigest()
             context = MagicMock()
-            context.__enter__.return_value.execute.return_value.fetchall.return_value = [{'token_sha256': keep_hash}]
+            def lookup(sql, args):
+                self.assertIn("status='pending'", sql)
+                return MagicMock(fetchone=lambda: args == ('alice', keep_hash))
+            context.__enter__.return_value.execute.side_effect = lookup
             with patch.object(jobs, 'DATASET_DIR', datasets), \
                  patch.object(type(jobs.registry), 'enabled', new_callable=unittest.mock.PropertyMock, return_value=True), \
                  patch.object(jobs.registry, '_connect', return_value=context):

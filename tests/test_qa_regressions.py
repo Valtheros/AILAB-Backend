@@ -199,6 +199,12 @@ class QaRegressionTests(unittest.TestCase):
                  patch.object(type(main.resource_repository), 'enabled', new_callable=PropertyMock, return_value=True), \
                  patch.object(main.resource_repository, '_connect', return_value=empty_conn), \
                  patch.object(main.storage_service, 'trim_idle') as trim_mock:
+                with patch('staged_uploads.shutil.rmtree', side_effect=PermissionError('denied')):
+                    with self.assertRaises(HTTPException) as clear_failure:
+                        main.discard_staged_upload(token, alice_req)
+                self.assertEqual(clear_failure.exception.status_code, 503)
+                trim_mock.assert_not_called()
+                self.assertTrue((store.owner_root('alice') / token / 'manifest.json').is_file())
                 self.assertEqual(main.discard_staged_upload(token, alice_req), {'ok': True, 'discarded': True})
                 trim_mock.assert_called_once_with('alice')
                 self.assertFalse((store.owner_root('alice') / token).exists())
@@ -350,97 +356,18 @@ class QaRegressionTests(unittest.TestCase):
         self.assertEqual(result[0]['usage']['requests'], 4)
         self.assertEqual(result[1]['usage'], {'requests': 0, 'completed': 0, 'failed': 0, 'pending': 0, 'averageQueueSeconds': None})
 
-    def test_studio_project_deleted_bridge_handles_cleanup_guards_and_idempotency(self):
-        import os
-        import uuid
-        from unittest.mock import MagicMock
-        from dataset_storage import owner_dataset_path
-        import label_studio_api
-
-        with tempfile.TemporaryDirectory() as temp:
-            datasets = Path(temp) / 'datasets'
-            work = Path(temp) / 'work'
-            uploads = datasets / '.label-studio-uploads'
-            previews = datasets / '.label-studio-previews'
-            published = owner_dataset_path(datasets, 'alice', 'published-v1')
-            for d in (uploads, previews, work, published):
-                d.mkdir(parents=True, exist_ok=True)
-            (published / 'keep.txt').write_text('keep')
-
-            op_preview = str(uuid.uuid4())
-            op_upload = str(uuid.uuid4())
-            (previews / op_preview).mkdir()
-            (previews / op_preview / 'img.png').write_bytes(b'preview')
-            (work / op_preview).mkdir()
-            (uploads / 'u.zip').write_bytes(b'zip')
-            (work / op_upload).mkdir()
-
-            project_uuid = uuid.uuid4()
-            ops_rows = [
-                {'id': op_preview, 'preview_only': True, 'upload_path': None, 'result': {'accepted': False}},
-                {'id': op_upload, 'preview_only': False, 'upload_path': str(uploads / 'u.zip'), 'result': {}},
-            ]
-
-            def make_conn(*, projects=None, active=False, ops=None):
-                conn = MagicMock()
-                conn.__enter__.return_value = conn
-                def exec_sql(sql, _args=()):
-                    res = MagicMock()
-                    if 'pg_advisory_xact_lock' in sql:
-                        return res
-                    if 'from label_studio_projects where' in sql:
-                        res.fetchall.return_value = projects or []
-                    elif "status in ('queued','running')" in sql:
-                        res.fetchone.return_value = {'?column?': 1} if active else None
-                    elif 'select id,preview_only' in sql:
-                        res.fetchall.return_value = ops or []
-                    return res
-                conn.execute.side_effect = exec_sql
-                return conn
-
-            headers = [(b'authorization', b'Bearer secret'), (b'x-user-id', b'alice')]
-            req = Request({'type': 'http', 'headers': headers})
-            bad_secret_req = Request({'type': 'http', 'headers': [(b'authorization', b'Bearer wrong'), (b'x-user-id', b'alice')]})
-
-            with patch.dict(os.environ, {'LABEL_STUDIO_BRIDGE_SECRET': 'secret'}), \
-                 patch.object(label_studio_api, 'DATASET_DIR', datasets), \
-                 patch.object(label_studio_api.jobs, 'WORK_DIR', work), \
-                 patch.object(label_studio_api, 'owner', return_value={'id': 'alice', 'emailVerified': True, 'banned': False}):
-                # Unauthorized secret -> 401.
-                with self.assertRaises(HTTPException) as unauth:
-                    label_studio_api.studio_project_deleted(12, bad_secret_req, None)
-                self.assertEqual(unauth.exception.status_code, 401)
-
-                # Owner mismatch -> 403.
-                with self.assertRaises(HTTPException) as mismatch:
-                    label_studio_api.studio_project_deleted(
-                        12, req, label_studio_api.ProjectDeletedInput(owner_user_id='bob', ls_project_id=12)
-                    )
-                self.assertEqual(mismatch.exception.status_code, 403)
-
-                # Active operation -> 409.
-                with patch.object(label_studio_api.registry, '_connect', return_value=make_conn(projects=[{'id': project_uuid}], active=True)):
-                    with self.assertRaises(HTTPException) as busy:
-                        label_studio_api.studio_project_deleted(12, req, None)
-                    self.assertEqual(busy.exception.status_code, 409)
-
-                # Missing project row (draft cancelled) -> idempotent 200.
-                with patch.object(label_studio_api.registry, '_connect', return_value=make_conn(projects=[])):
-                    self.assertEqual(label_studio_api.studio_project_deleted(99, req, None), {'deleted': True, 'cleanedOperations': 0})
-
-                # Normal permanent delete -> cleans temp files, preserves published datasets, trims & reconciles.
-                with patch.object(label_studio_api.registry, '_connect', return_value=make_conn(projects=[{'id': project_uuid}], ops=ops_rows)), \
-                     patch.object(label_studio_api, 'enabled', return_value=True), \
-                     patch.object(label_studio_api.ledger, 'trim_idle') as trim_mock, \
-                     patch.object(label_studio_api.jobs, 'request_storage_reconcile') as reconcile_mock:
-                    res = label_studio_api.studio_project_deleted(
-                        12, req, label_studio_api.ProjectDeletedInput(owner_user_id='alice', ls_project_id=12, external_id=project_uuid)
-                    )
-                self.assertEqual(res, {'deleted': True, 'cleanedOperations': 2})
-                trim_mock.assert_called_once_with('alice')
-                reconcile_mock.assert_called_once_with('alice')
-                self.assertFalse((previews / op_preview).exists())
-                self.assertFalse((work / op_preview).exists())
-                self.assertFalse((work / op_upload).exists())
-                self.assertFalse((uploads / 'u.zip').exists())
-                self.assertTrue((published / 'keep.txt').is_file())
+    def test_studio_project_deletion_requires_authenticated_matching_owner(self):
+        import label_studio_api as api
+        request = Request({'type': 'http', 'headers': [(b'authorization', b'Bearer secret')]})
+        wrong = Request({'type': 'http', 'headers': [(b'authorization', b'Bearer wrong')]})
+        with patch.dict(os.environ, {'LABEL_STUDIO_BRIDGE_SECRET': 'secret'}), \
+             patch.object(api, 'owner', return_value={'id': 'alice'}), \
+             patch.object(api.jobs, 'finish_project_deletion') as finish:
+            for endpoint in (api.studio_project_deleted, api.prepare_project_deletion):
+                with self.assertRaises(HTTPException) as err:
+                    endpoint(12, wrong)
+                self.assertEqual(err.exception.status_code, 401)
+            with self.assertRaises(HTTPException) as err:
+                api.studio_project_deleted(12, request, api.ProjectDeletedInput(owner_user_id='bob', ls_project_id=12))
+            self.assertEqual(err.exception.status_code, 403)
+            finish.assert_not_called()

@@ -131,49 +131,6 @@ def delete_evaluation(evaluation_id: uuid.UUID, request: Request):
     return {'deleted': True}
 
 
-def _read_image_details(row: dict, items: list[dict]) -> dict[int, dict]:
-    if not row.get('result_path') or not items:
-        return {}
-    try:
-        base = contained_path(RUNS_DIR, Path(row['result_path'])).parent
-        path = contained_path(base, 'images.jsonl')
-    except ValueError:
-        return {}
-    if not path.is_file():
-        return {}
-    details: dict[int, dict] = {}
-    try:
-        with path.open('rb') as stream:
-            for item in items:
-                offset = item.get('record_offset')
-                length = item.get('record_length')
-                if offset is None or length is None or length < 0 or length > 10 * 1024 * 1024:
-                    continue
-                stream.seek(offset)
-                record = json.loads(stream.read(length))
-                if isinstance(record, dict):
-                    details[item['ordinal']] = record
-    except (OSError, ValueError):
-        return {}
-    return details
-
-
-def _public_image_item(item: dict, detail: dict | None = None) -> dict:
-    entry = {
-        'ordinal': item['ordinal'],
-        'filename': item['filename'],
-        'outcome': item['outcome'],
-        'score': item['score'],
-        'fp_count': item['fp_count'],
-        'fn_count': item['fn_count'],
-    }
-    if detail:
-        for key in ('boxCounts', 'maskCounts', 'boxOutcome', 'maskOutcome'):
-            if key in detail:
-                entry[key] = detail[key]
-    return entry
-
-
 @router.get('/evaluations/{evaluation_id}/images')
 def evaluation_images(evaluation_id: uuid.UUID, request: Request,
                       outcome: Literal['all', 'correct', 'incorrect', 'error', 'fp', 'fn', 'box_incorrect', 'mask_incorrect'] = 'all',
@@ -183,30 +140,21 @@ def evaluation_images(evaluation_id: uuid.UUID, request: Request,
     if row['status'] not in {'completed', 'partial'}:
         raise PublicError('RESULT_NOT_READY', 'Evaluation images are not ready.', status=409)
     order = 'score asc nulls last,ordinal' if sort == 'score' else 'ordinal'
-    if outcome in {'box_incorrect', 'mask_incorrect'}:
-        with registry._connect() as connection:
-            candidates = connection.execute(f'''select ordinal,filename,outcome,score,fp_count,fn_count,record_offset,record_length
-                                              from evaluation_images where evaluation_id=%s and outcome='incorrect'
-                                              order by {order}''', [evaluation_id]).fetchall()
-        details = _read_image_details(row, [dict(item) for item in candidates])
-        target_key = 'boxOutcome' if outcome == 'box_incorrect' else 'maskOutcome'
-        matched = [dict(item) for item in candidates if details.get(item['ordinal'], {}).get(target_key) == 'incorrect']
-        page = matched[offset:offset + limit]
-        return {'images': [_public_image_item(item, details.get(item['ordinal'])) for item in page],
-                'total': len(matched), 'offset': offset, 'limit': limit}
-
-    condition = (' and fp_count>0' if outcome == 'fp' else ' and fn_count>0' if outcome == 'fn'
-                 else '' if outcome == 'all' else ' and outcome=%s')
-    args = [evaluation_id] + ([] if outcome in {'all', 'fp', 'fn'} else [outcome])
+    conditions = {
+        'all': '', 'fp': ' and fp_count>0', 'fn': ' and fn_count>0',
+        'box_incorrect': " and detection_summary->>'boxOutcome'='incorrect'",
+        'mask_incorrect': " and detection_summary->>'maskOutcome'='incorrect'",
+    }
+    condition = conditions.get(outcome, ' and outcome=%s')
+    args = [evaluation_id] if outcome in conditions else [evaluation_id, outcome]
     with registry._connect() as connection:
         total = connection.execute(f'select count(*) as count from evaluation_images where evaluation_id=%s{condition}', args).fetchone()['count']
-        items = connection.execute(f'''select ordinal,filename,outcome,score,fp_count,fn_count,record_offset,record_length
+        items = connection.execute(f'''select ordinal,filename,outcome,score,fp_count,fn_count,detection_summary
                                      from evaluation_images where evaluation_id=%s{condition}
                                      order by {order} limit %s offset %s''', [*args, limit, offset]).fetchall()
-    rows = [dict(item) for item in items]
-    details = _read_image_details(row, rows)
-    return {'images': [_public_image_item(item, details.get(item['ordinal'])) for item in rows],
-            'total': total, 'offset': offset, 'limit': limit}
+    for item in items:
+        item.update(item.pop('detection_summary') or {})
+    return {'images': items, 'total': total, 'offset': offset, 'limit': limit}
 
 
 @router.get('/evaluations/{evaluation_id}/images/{ordinal}')

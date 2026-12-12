@@ -197,7 +197,6 @@ async def request_id(request: Request, call_next):
 ensure_runtime_dirs()
 training_service = TrainingService()
 staged_uploads = StagedUploadStore(DATASET_DIR)
-staged_uploads.cleanup()
 
 
 class TrainRequest(BaseModel):
@@ -967,7 +966,11 @@ def discard_staged_upload(token: str, request: Request):
                 ).fetchone()
             if intent:
                 raise HTTPException(status_code=409, detail="Dataset import already exists for this upload.")
-        discarded = staged_uploads.discard(token, owner_id)
+        try:
+            discarded = staged_uploads.discard(token, owner_id)
+        except OSError as exc:
+            logging.getLogger(__name__).exception("Failed to clear staged upload for %s", owner_id)
+            raise HTTPException(status_code=503, detail="Could not clear the staged upload. Please retry.") from exc
     if discarded:
         try:
             storage_service.trim_idle(owner_id)
@@ -1097,7 +1100,7 @@ def _import_dataset(payload: StagedImportRequest, request: Request):
                                 raise HTTPException(status_code=404, detail='Pending upload was not found')
                             extracted_dir = contained_path(stage_dir, 'dataset')
                         else:
-                            _staged, extracted_dir, stage_dir = staged_uploads.consume(token, owner_id)
+                            _staged, extracted_dir, stage_dir = staged_uploads.consume(token, owner_id, reserved=True)
                         if not extracted_dir.is_dir() or not (stage_dir / MANIFEST_NAME).is_file():
                             raise HTTPException(status_code=410, detail='Pending upload expired. Upload the ZIP again.')
                         source = json.loads((stage_dir / MANIFEST_NAME).read_bytes())

@@ -119,6 +119,14 @@ the destination exists. A cancelled version number stays reserved. After a
 rename, resume instead: never delete a destination to clear an intent.
 If ownership or a hash cannot be verified, preserve the files for inspection.
 Pending imports block account transfer or removal until resolved.
+The 30-minute ZIP preview expiry applies only before a version is reserved.
+Both the periodic sweep and the next upload check the pending intent under
+the same token lock as import. A failed Clear keeps the preview retryable.
+
+Mask R-CNN reviews page by the box/mask summary written to
+`evaluation_images.detection_summary`. A damaged JSONL detail affects only
+that image. Rows with no summary retain their original outcome; re-evaluate
+for separate box/mask filters rather than inferring historic results.
 
 DeepLab COCO exports number polygon categories from 1 across splits, with
 0 for background and 255 for ignored pixels. The checkpoint carries this
@@ -152,13 +160,12 @@ Never infer that a file is safe to delete from an absent UI entry alone.
 Deleting a Label Studio project in Project Settings uses **direct permanent
 deletion** (with typed project-name confirmation in Label Studio):
 
-- Deletion is blocked (`409 Conflict`) while the project has an active
-  `queued`/`running` Label Studio operation or an active upload lease.
-- Label Studio stages `media/upload/<ls_project_id>/` inside
-  `.ailab-project-deletions/`, deletes the project's `SnapshotImage`,
-  `Snapshot`, `ImageRecord`, `FileUpload`, `Workspace`, and `Project` records
-  transactionally (restoring staged media if commit fails), and removes the
-  staged directory after commit.
+- The internal `prepare-deletion` call checks **all** queued/running operations
+  under the same project lock as create/retry. A non-null `delete_requested_at`
+  blocks new uploads, transfers, retries and preview imports. Label Studio
+  also refuses deletion during active upload leases.
+- Label Studio records pending media cleanup in the same transaction as
+  deleting the project. Files stay in place until the outer commit succeeds.
 - Label Studio then calls `POST /internal/label-studio/projects/{remote_id}/deleted`
   on the AILAB backend, which validates ownership, guards against active
   operations, idempotently marks `label_studio_projects.deleted_at`, cleans
@@ -170,6 +177,15 @@ deletion** (with typed project-name confirmation in Label Studio):
   **never** removed when a Label Studio project is deleted.
 - Existing legacy soft-deleted projects created prior to this change are left
   untouched on disk and require explicit operator/user approval before cleanup.
+- If the callback fails, the Label Studio worker reconciles reservations
+  older than a minute on the five-minute sweep. It retries confirmed deletes
+  and unlocks rolled-back projects. A bridge failure is not proof of deletion.
+
+Rollout: pause project deletion, drain affected workers, apply the additive
+backend schema with `python -m scripts.apply_schema` and Label Studio migration
+`ailab.0002` (normal startup), then update both apps and the Label Studio and
+compute workers together. Before rolling back, resolve outstanding deletion
+reservations and media receipts. Leave additive columns/tables in place.
 
 On the inspection date the database contained 27 datasets, 58 runs, seven
 active Label Studio projects, and one legacy Annotation project with 201 image

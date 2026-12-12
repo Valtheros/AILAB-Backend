@@ -1,5 +1,7 @@
 """Integration tests require a disposable PostgreSQL database with 'test' in its name."""
+import json
 import os
+import tempfile
 import unittest
 import uuid
 from pathlib import Path
@@ -11,6 +13,8 @@ from psycopg import sql
 from psycopg.rows import dict_row
 
 import label_studio_jobs as jobs
+import label_studio_api as api
+from starlette.requests import Request
 
 
 DSN = os.getenv('AILAB_LABEL_ACCOUNT_TEST_DSN', '')
@@ -48,6 +52,77 @@ class LabelAccountCleanupIntegrationTests(unittest.TestCase):
             self.bob_project = c.execute(
                 "insert into label_studio_projects(owner_user_id,ls_project_id,name,kind) values('bob',2,'Bob','object_detection') returning id"
             ).fetchone()['id']
+
+    def prepare(self):
+        data = {'id': 1, 'name': 'Alice', 'kind': 'object_detection', 'external_id': str(self.alice_project)}
+        request = Request({'type': 'http', 'headers': [(b'x-label-project', json.dumps(data).encode())]})
+        with patch.object(api, 'bridge_owner', return_value={'id': 'alice'}):
+            return api.prepare_project_deletion(1, request)
+
+    def test_delete_blocks_old_retry_and_reservation_blocks_new_work_until_rollback(self):
+        with self.connect() as c:
+            c.execute("""update "user" set banned=false where id='alice'""")
+            old = c.execute("""insert into label_studio_operations(owner_user_id,project_id,kind,status,created_at)
+                values('alice',%s,'publish','failed',now()-interval '1 day') returning id""", (self.alice_project,)).fetchone()['id']
+            c.execute("""insert into label_studio_operations(owner_user_id,project_id,kind,status)
+                select 'alice',%s,'publish','completed' from generate_series(1,5)""", (self.alice_project,))
+        with patch.object(jobs.registry, '_connect', side_effect=self.connect), patch.object(jobs, 'enqueue'):
+            jobs.retry('alice', old)
+            with self.assertRaises(api.HTTPException) as conflict:
+                self.prepare()
+            self.assertEqual(conflict.exception.status_code, 409)
+            jobs.cancel('alice', old)
+            self.assertTrue(self.prepare()['prepared'])
+            with self.assertRaises(FileNotFoundError):
+                jobs.retry('alice', old)
+            with self.assertRaises(FileNotFoundError):
+                jobs.create('alice', self.alice_project, 'publish')
+            with self.connect() as c:
+                c.execute("update label_studio_projects set delete_requested_at=now()-interval '5 minutes' where id=%s",
+                          (self.alice_project,))
+            with patch.object(jobs, 'bridge', return_value={'deleted': False}):
+                jobs.reconcile_project_deletions()
+            self.assertEqual(jobs.retry('alice', old)['status'], 'queued')
+
+    def test_worker_retries_interrupted_delete_and_only_cleans_owned_temporary_files(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(jobs, 'DATASET_DIR', Path(tmp)), \
+             patch.object(jobs, 'WORK_DIR', Path(tmp) / '.work'), patch.object(jobs, 'enabled', return_value=True), \
+             patch.object(jobs, 'trim_idle') as trim, patch.object(jobs, 'request_storage_reconcile') as reconcile, \
+             patch.object(jobs.registry, '_connect', side_effect=self.connect):
+            archive = Path(tmp) / '.label-studio-uploads' / 'a.zip'
+            archive.parent.mkdir()
+            archive.touch()
+            published = Path(tmp) / 'published-v1'
+            published.mkdir()
+            with self.connect() as c:
+                op = c.execute("""insert into label_studio_operations(owner_user_id,project_id,kind,status,preview_only,upload_path)
+                    values('alice',%s,'publish','completed',true,%s) returning id""",
+                    (self.alice_project, str(archive))).fetchone()['id']
+            preview = Path(tmp) / '.label-studio-previews' / str(op)
+            work = jobs.WORK_DIR / str(op)
+            for folder in (preview, work):
+                folder.mkdir(parents=True)
+            self.prepare()
+            with self.assertRaises(FileNotFoundError):
+                jobs.accept_preview('alice', op, discard=True)
+            with self.connect() as c:
+                c.execute("update label_studio_projects set delete_requested_at=now()-interval '5 minutes' where id=%s",
+                          (self.alice_project,))
+            with patch.object(jobs, 'bridge', return_value={'deleted': True}) as bridge:
+                with patch.object(jobs.shutil, 'rmtree', side_effect=PermissionError), self.assertLogs(jobs.logger, 'ERROR'):
+                    jobs.reconcile_project_deletions()
+                trim.assert_not_called()
+                jobs.reconcile_project_deletions()
+                jobs.reconcile_project_deletions()
+                self.assertEqual(bridge.call_count, 2)
+            self.assertEqual(jobs.finish_project_deletion('alice', 1, self.alice_project), 0)
+            self.assertTrue(published.is_dir())
+            self.assertFalse(any(path.exists() for path in (preview, work, archive)))
+            trim.assert_called_once_with('alice')
+            reconcile.assert_called_once_with('alice')
+            with self.connect() as c:
+                self.assertEqual(c.execute("select status from label_studio_operations where id=%s", (op,)).fetchone()['status'], 'cancelled')
+                self.assertIsNone(c.execute("select deleted_at from label_studio_projects where id=%s", (self.bob_project,)).fetchone()['deleted_at'])
 
     def test_removes_foreign_keys_only_for_owner_and_is_retryable(self):
         with self.connect() as c:

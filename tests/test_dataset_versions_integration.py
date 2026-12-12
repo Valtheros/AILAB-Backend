@@ -31,13 +31,13 @@ class DatasetVersionIntegrationTests(unittest.TestCase):
         require_test_database(registry.database_url)
         require_test_storage('RUNS_DIR', 'DATASET_DIR', 'STORAGE_DIR', 'APP_BASE_DIR', 'TMPDIR')
         global main
-        import main
         from scripts.apply_schema import apply
         with registry._connect() as connection:
             connection.execute('''create table if not exists "user"(id text primary key,email text unique,name text,
                                   "emailVerified" boolean default true,banned boolean default false,role text default 'user')''')
             apply(connection)
             apply(connection)
+        import main
 
     def setUp(self):
         with registry._connect() as connection:
@@ -130,6 +130,21 @@ class DatasetVersionIntegrationTests(unittest.TestCase):
         repeated = main.import_dataset(payload, self.request())
         self.assertEqual(recovered['id'], repeated['id'])
         self.assertEqual(len(registry.list_datasets('alice')), 1)
+
+    def test_interruption_after_intent_before_rename_survives_expiry_and_new_upload(self):
+        token = self.stage()
+        path = self.store.peek(token, 'alice')[2]
+        with patch.object(self.store, 'consume', side_effect=RuntimeError('interrupted')):
+            with self.assertRaisesRegex(RuntimeError, 'interrupted'):
+                main.import_dataset(main.StagedImportRequest(uploadToken=token), self.request())
+        pending, = main.list_datasets(self.request(), True)['pendingImports']
+        with patch('staged_uploads.time.time', return_value=10**11):
+            self.store.cleanup()
+            self.stage()
+            self.assertTrue(path.exists())
+            result = main.import_dataset(main.StagedImportRequest(importId=pending['id']), self.request())
+        self.assertEqual(result['version'], 1)
+        self.assertEqual(main.list_datasets(self.request(), True)['pendingImports'], [])
 
     def test_resume_after_refresh_and_expiry_is_owner_scoped(self):
         token = self.stage()

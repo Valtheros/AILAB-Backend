@@ -87,8 +87,9 @@ class EvaluationWriter:
         offset = self.stream.tell()
         self.stream.write(encoded)
         relative = source.resolve().relative_to(self.dataset_root).as_posix()
+        summary = {key: detail[key] for key in ('boxOutcome', 'maskOutcome', 'boxCounts', 'maskCounts') if key in detail}
         self.pending.append((self.evaluation_id, self.total, source.name[:512], relative, outcome, score,
-                             offset, len(encoded), fp, fn))
+                             offset, len(encoded), fp, fn, json.dumps(summary) if summary else None))
         self.total += 1
         if len(self.pending) >= 50:
             self.flush()
@@ -110,7 +111,8 @@ class EvaluationWriter:
         self.stream.flush()
         with registry._connect() as connection:
             connection.cursor().executemany('''insert into evaluation_images(evaluation_id,ordinal,filename,source_path,
-                outcome,score,record_offset,record_length,fp_count,fn_count) values(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)''', self.pending)
+                outcome,score,record_offset,record_length,fp_count,fn_count,detection_summary)
+                values(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s::jsonb)''', self.pending)
             connection.execute('''update compute_jobs set progress_current=greatest(progress_current,%s) where id=%s and dispatch_token=%s
                                   and status='running' ''', (self.total, self.row['id'], self.row['dispatch_token']))
         self.pending.clear()

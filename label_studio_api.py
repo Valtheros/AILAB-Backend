@@ -2,9 +2,7 @@ from __future__ import annotations
 
 import json
 import uuid
-import logging
 import os
-import shutil
 import tempfile
 import hmac
 import anyio
@@ -92,7 +90,7 @@ def label_storage(request_id: uuid.UUID, action: Literal['reserve', 'release'], 
                 values(%s,%s,%s,%s,%s) on conflict do nothing''',
                 (payload.externalId, user['id'], payload.project, payload.name, payload.kind))
             owned = c.execute('''select 1 from label_studio_projects where id=%s and owner_user_id=%s
-                and ls_project_id=%s and deleted_at is null''', (payload.externalId, user['id'], payload.project)).fetchone()
+                and ls_project_id=%s and deleted_at is null and delete_requested_at is null''', (payload.externalId, user['id'], payload.project)).fetchone()
             if not owned:
                 raise HTTPException(404, 'Project not found.')
         ledger.reserve(user['id'], key, 'label_upload', payload.requiredBytes)
@@ -155,6 +153,32 @@ class ProjectDeletedInput(BaseModel):
     permanent: bool = True
 
 
+@internal_router.post('/projects/{remote_id}/prepare-deletion')
+def prepare_project_deletion(remote_id: int, request: Request):
+    user = bridge_owner(request)
+    item = json.loads(request.headers.get('x-label-project', '{}'))
+    if not isinstance(item, dict) or item.get('id') != remote_id or not all(
+        isinstance(item.get(key), str) for key in ('external_id', 'name', 'kind')
+    ):
+        raise HTTPException(400, 'Invalid project metadata.')
+    project_id = uuid.UUID(item['external_id'])
+    with registry._connect() as c:
+        # A cancelled creation may not have made its first upload yet.
+        c.execute('''insert into label_studio_projects(id,owner_user_id,ls_project_id,name,kind)
+                     values(%s,%s,%s,%s,%s) on conflict do nothing''',
+                  (project_id, user['id'], remote_id, item['name'], item['kind']))
+        project = c.execute('''select id from label_studio_projects where id=%s and owner_user_id=%s
+                               and ls_project_id=%s and deleted_at is null for update''',
+                            (project_id, user['id'], remote_id)).fetchone()
+        if not project:
+            raise HTTPException(409, 'Project ownership or deletion state changed.')
+        if c.execute("""select 1 from label_studio_operations where project_id=%s
+                        and status in ('queued','running') limit 1""", (project_id,)).fetchone():
+            raise HTTPException(409, 'Cancel or finish active Label Studio operations before deleting this project.')
+        c.execute('update label_studio_projects set delete_requested_at=now() where id=%s', (project_id,))
+    return {'prepared': True}
+
+
 @internal_router.post('/projects/{remote_id}/deleted')
 def studio_project_deleted(remote_id: int, request: Request, body: ProjectDeletedInput | None = Body(default=None)):
     user = bridge_owner(request)
@@ -173,61 +197,8 @@ def studio_project_deleted(remote_id: int, request: Request, body: ProjectDelete
     if body and body.ls_project_id is not None and body.ls_project_id != remote_id:
         raise HTTPException(400, 'Project mismatch.')
 
-    ops = []
-    with registry._connect() as c:
-        c.execute('select pg_advisory_xact_lock(%s)', (registry._lock_key('user-resources:' + user['id']),))
-        projects = c.execute(
-            'select id from label_studio_projects where owner_user_id=%s and ls_project_id=%s for update',
-            (user['id'], remote_id),
-        ).fetchall()
-        if not projects and body and body.external_id:
-            projects = c.execute(
-                'select id from label_studio_projects where owner_user_id=%s and id=%s for update',
-                (user['id'], body.external_id),
-            ).fetchall()
-        if projects:
-            project_ids = [row['id'] for row in projects]
-            if c.execute(
-                "select 1 from label_studio_operations where owner_user_id=%s and project_id=any(%s) and status in ('queued','running') limit 1",
-                (user['id'], project_ids),
-            ).fetchone():
-                raise HTTPException(409, 'Cancel or finish active Label Studio operations before deleting this project.')
-            c.execute(
-                'update label_studio_projects set deleted_at=coalesce(deleted_at,now()) where owner_user_id=%s and id=any(%s)',
-                (user['id'], project_ids),
-            )
-            ops = c.execute(
-                "select id,preview_only,upload_path,result from label_studio_operations where owner_user_id=%s and project_id=any(%s) and status not in ('queued','running')",
-                (user['id'], project_ids),
-            ).fetchall()
-            c.execute(
-                "update label_studio_operations set snapshot_id=null,upload_path=null where owner_user_id=%s and project_id=any(%s) and status not in ('queued','running')",
-                (user['id'], project_ids),
-            )
-
-    uploads_root = contained_path(DATASET_DIR, '.label-studio-uploads')
-    previews_root = contained_path(DATASET_DIR, '.label-studio-previews')
-    for op in ops:
-        if op.get('upload_path'):
-            try:
-                contained_path(uploads_root, Path(op['upload_path'])).unlink(missing_ok=True)
-            except (OSError, ValueError):
-                logging.getLogger(__name__).warning('Failed cleaning Label Studio upload %s', op['upload_path'], exc_info=True)
-        op_id = str(op['id'])
-        work_path = contained_path(jobs.WORK_DIR, op_id)
-        if work_path.exists():
-            shutil.rmtree(work_path, ignore_errors=True)
-        result = op.get('result') if isinstance(op.get('result'), dict) else {}
-        if op.get('preview_only') and not result.get('accepted'):
-            preview_path = contained_path(previews_root, op_id)
-            if preview_path.exists():
-                shutil.rmtree(preview_path, ignore_errors=True)
-
-    if enabled():
-        ledger.trim_idle(user['id'])
-        jobs.request_storage_reconcile(user['id'])
-
-    return {'deleted': True, 'cleanedOperations': len(ops)}
+    cleaned = jobs.finish_project_deletion(user['id'], remote_id, body.external_id if body else None)
+    return {'deleted': True, 'cleanedOperations': cleaned}
 
 
 @internal_router.post('/projects/{remote_id}/operations/{operation_id}/{action}')
@@ -275,7 +246,7 @@ def owner(request):
 def project_for(subject, project_id):
     with registry._connect() as c:
         row = c.execute('select * from label_studio_projects where owner_user_id=%s and id=%s and deleted_at is null', (subject, project_id)).fetchone()
-    if not row:
+    if not row or row.get('delete_requested_at'):
         raise FileNotFoundError('Project not found.')
     return dict(row)
 

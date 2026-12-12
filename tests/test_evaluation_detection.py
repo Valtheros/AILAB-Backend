@@ -229,60 +229,6 @@ class EvaluationDetectionTests(unittest.TestCase):
             self.assertEqual(second_call.kwargs['fp'], 0)
             self.assertEqual(second_call.kwargs['fn'], 0)
 
-    def test_evaluation_images_endpoint_supports_box_mask_filters_and_legacy_records(self):
-        import evaluation_api
-
-        with tempfile.TemporaryDirectory() as temporary:
-            runs = Path(temporary) / 'runs'
-            eval_dir = runs / 'run-1' / 'evaluations' / 'eval-1'
-            eval_dir.mkdir(parents=True)
-            records = [
-                {'counts': {'tp': 0, 'fp': 1, 'fn': 1}, 'boxCounts': {'tp': 1, 'fp': 0, 'fn': 0},
-                 'maskCounts': {'tp': 0, 'fp': 1, 'fn': 1}, 'boxOutcome': 'correct', 'maskOutcome': 'incorrect'},
-                {'counts': {'tp': 1, 'fp': 0, 'fn': 0}},  # legacy without boxCounts/maskCounts
-            ]
-            offsets = []
-            with (eval_dir / 'images.jsonl').open('wb') as stream:
-                for rec in records:
-                    off = stream.tell()
-                    data = (json.dumps(rec) + '\n').encode('utf-8')
-                    stream.write(data)
-                    offsets.append((off, len(data)))
-            db_rows = [
-                {'ordinal': 0, 'filename': 'a.png', 'outcome': 'incorrect', 'score': None, 'fp_count': 1, 'fn_count': 1,
-                 'record_offset': offsets[0][0], 'record_length': offsets[0][1]},
-                {'ordinal': 1, 'filename': 'legacy.png', 'outcome': 'correct', 'score': None, 'fp_count': 0, 'fn_count': 0,
-                 'record_offset': offsets[1][0], 'record_length': offsets[1][1]},
-            ]
-            eval_row = {'id': 'eval-1', 'status': 'completed', 'result_path': str(eval_dir / 'report.json')}
-
-            def fake_execute(sql, args=()):
-                res = MagicMock()
-                if 'count(*)' in sql:
-                    res.fetchone.return_value = {'count': len(db_rows)}
-                elif "outcome='incorrect'" in sql:
-                    res.fetchall.return_value = [r for r in db_rows if r['outcome'] == 'incorrect']
-                else:
-                    res.fetchall.return_value = db_rows
-                return res
-
-            conn = MagicMock()
-            conn.__enter__.return_value.execute.side_effect = fake_execute
-            with patch.object(evaluation_api, 'RUNS_DIR', runs), \
-                 patch.object(evaluation_api, 'owner', return_value={'id': 'alice'}), \
-                 patch.object(evaluation_api, '_evaluation', return_value=eval_row), \
-                 patch.object(evaluation_api.registry, '_connect', return_value=conn):
-                all_res = evaluation_api.evaluation_images('eval-1', MagicMock(), outcome='all', offset=0, limit=48)
-                mask_res = evaluation_api.evaluation_images('eval-1', MagicMock(), outcome='mask_incorrect', offset=0, limit=48)
-                box_res = evaluation_api.evaluation_images('eval-1', MagicMock(), outcome='box_incorrect', offset=0, limit=48)
-
-            self.assertEqual(all_res['images'][0]['maskOutcome'], 'incorrect')
-            self.assertNotIn('maskCounts', all_res['images'][1])
-            self.assertEqual([item['ordinal'] for item in mask_res['images']], [0])
-            self.assertEqual(mask_res['total'], 1)
-            self.assertEqual(box_res['images'], [])
-            self.assertEqual(box_res['total'], 0)
-
 
 if __name__ == '__main__':
     unittest.main()
