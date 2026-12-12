@@ -81,9 +81,7 @@ def add_release(connection, app, run_slug):
     connection.execute('update model_apps set next_version=next_version+1,updated_at=now() where id=%s', (app['id'],))
 
 
-def describe(connection, row, *, managing=False, version=None):
-    releases = connection.execute('''select r.*,t.run_slug from model_app_releases r
-        join training_tasks t on t.id=r.run_id where r.app_id=%s order by r.version desc''', (row['id'],)).fetchall()
+def _format_description(row, releases, usage, *, managing=False, version=None):
     selected = next((r for r in releases if r['version'] == (version or row['active_version'])), None)
     if selected is None and managing and releases:
         selected = releases[0]
@@ -95,13 +93,57 @@ def describe(connection, row, *, managing=False, version=None):
     if managing:
         result['releases'] = [{'version': r['version'], 'runSlug': r['run_slug'], 'testedAt': r['tested_at'],
                                'checkpointSha256': r['checkpoint_sha256'], 'createdAt': r['created_at']} for r in releases]
-        result['usage'] = dict(connection.execute('''select count(*) as requests,
+        result['usage'] = usage
+    return result
+
+
+def describe_many(connection, rows, *, managing=False):
+    if not rows:
+        return []
+    app_ids = [row['id'] for row in rows]
+    release_rows = connection.execute('''select r.*,t.run_slug from model_app_releases r
+        join training_tasks t on t.id=r.run_id where r.app_id=any(%s) order by r.app_id,r.version desc''',
+        (app_ids,)).fetchall()
+    releases_by_app: dict[Any, list[dict]] = {}
+    for release in release_rows:
+        releases_by_app.setdefault(release['app_id'], []).append(release)
+    usage_by_app: dict[Any, dict] = {}
+    if managing:
+        usage_rows = connection.execute('''select model_app_id,
+            count(*) as requests,
             count(*) filter(where status='completed') as completed,
             count(*) filter(where status='failed') as failed,
             count(*) filter(where status=any(%s)) as pending,
             round(avg(extract(epoch from started_at-created_at))::numeric,2) as "averageQueueSeconds"
-            from compute_jobs where model_app_id=%s''', (['queued', *compute.ACTIVE], row['id'])).fetchone())
-    return result
+            from compute_jobs where model_app_id=any(%s) and is_model_app group by model_app_id''',
+            (['queued', *compute.ACTIVE], app_ids)).fetchall()
+        for entry in usage_rows:
+            app_id = entry['model_app_id']
+            usage_by_app[app_id] = {k: v for k, v in entry.items() if k != 'model_app_id'}
+    empty_usage = {'requests': 0, 'completed': 0, 'failed': 0, 'pending': 0, 'averageQueueSeconds': None}
+    return [
+        _format_description(
+            row,
+            releases_by_app.get(row['id'], []),
+            usage_by_app.get(row['id'], dict(empty_usage)),
+            managing=managing,
+        )
+        for row in rows
+    ]
+
+
+def describe(connection, row, *, managing=False, version=None):
+    releases = connection.execute('''select r.*,t.run_slug from model_app_releases r
+        join training_tasks t on t.id=r.run_id where r.app_id=%s order by r.version desc''', (row['id'],)).fetchall()
+    usage = None
+    if managing:
+        usage = dict(connection.execute('''select count(*) as requests,
+            count(*) filter(where status='completed') as completed,
+            count(*) filter(where status='failed') as failed,
+            count(*) filter(where status=any(%s)) as pending,
+            round(avg(extract(epoch from started_at-created_at))::numeric,2) as "averageQueueSeconds"
+            from compute_jobs where model_app_id=%s and is_model_app''', (['queued', *compute.ACTIVE], row['id'])).fetchone())
+    return _format_description(row, releases, usage, managing=managing, version=version)
 
 
 def resolve(subject, owner_id, slug, version=None, connection=None, *, lock=False):

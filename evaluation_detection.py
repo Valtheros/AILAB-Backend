@@ -51,14 +51,18 @@ def _coco_image_path(root, annotation_path, file_name):
     return next((candidate for candidate in candidates if candidate.is_file()), candidates[0])
 
 
-def _coco_test_data(root, model_classes):
+def _coco_test_data(root, model_classes, *, semantic=False):
     annotation_path = _test_annotation_file(root)
     if annotation_path is None:
         return None
     data = read_json_limited(annotation_path)
     validate_coco_document(data, str(annotation_path))
     categories = data.get('categories', [])
-    mapping = _class_map([category.get('name', '') for category in categories], model_classes)
+    if semantic:
+        # COCO exports may declare an unused parent category with no mask ID.
+        used = {item['category_id'] for item in data.get('annotations', [])}
+        categories = [item for item in categories if item['id'] in used or _name(item.get('name', '')) in model_classes]
+    mapping = [] if semantic and not categories else _class_map([category.get('name', '') for category in categories], model_classes)
     ids = {category['id']: mapped for category, mapped in zip(categories, mapping)}
     by_image = {}
     for annotation in data.get('annotations', []):
@@ -220,22 +224,39 @@ def evaluate_detection(row, root, metadata, run_dir, model_type, writer, device,
     categories = [{'id': index, 'name': name} for index, name in enumerate(classes, 1)]
     bbox, by_image = detection_report(images, annotations, categories, predictions, 'bbox')
     metrics = {'boxes': bbox}
+    mask_by_image = None
     if instance:
-        metrics['masks'], _ = detection_report(images, annotations, categories, predictions, 'segm')
+        metrics['masks'], mask_by_image = detection_report(images, annotations, categories, predictions, 'segm')
     for path, image_id, detail in records:
         if image_id is None:
             writer.add(path, 'error', None, detail)
         else:
-            scores = by_image[image_id]
-            detail['counts'] = scores
+            box_scores = by_image[image_id]
             if instance:
+                mask_scores = mask_by_image[image_id]
+                box_incorrect = bool(box_scores['fp'] or box_scores['fn'])
+                mask_incorrect = bool(mask_scores['fp'] or mask_scores['fn'])
+                scores = {
+                    'tp': min(box_scores['tp'], mask_scores['tp']),
+                    'fp': max(box_scores['fp'], mask_scores['fp']),
+                    'fn': max(box_scores['fn'], mask_scores['fn']),
+                }
+                detail['boxCounts'] = box_scores
+                detail['maskCounts'] = mask_scores
+                detail['boxOutcome'] = 'incorrect' if box_incorrect else 'correct'
+                detail['maskOutcome'] = 'incorrect' if mask_incorrect else 'correct'
+                detail['counts'] = scores
                 from evaluation_executor import _semantic_coco_mask
                 actual_mask = _semantic_coco_mask(detail['actual'], detail['width'], detail['height'])
                 predicted_mask = _semantic_coco_mask([item for item in detail['predictions'] if item['score'] >= .25],
                                                      detail['width'], detail['height'])
                 detail['actualMask'] = writer.save_mask('actual', actual_mask)
                 detail['predictedMask'] = writer.save_mask('predicted', predicted_mask)
-            writer.add(path, 'incorrect' if scores['fp'] or scores['fn'] else 'correct', None, detail,
-                       fp=scores['fp'], fn=scores['fn'])
+                outcome = 'incorrect' if box_incorrect or mask_incorrect else 'correct'
+            else:
+                scores = box_scores
+                detail['counts'] = scores
+                outcome = 'incorrect' if scores['fp'] or scores['fn'] else 'correct'
+            writer.add(path, outcome, None, detail, fp=scores['fp'], fn=scores['fn'])
     return {'status': 'partial' if len(images) != len(items) else 'completed', 'metrics': metrics,
             'classMapping': mapping, 'evaluated': len(images), 'skipped': len(items) - len(images)}

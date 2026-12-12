@@ -108,6 +108,32 @@ Lowering only the temporary test account's quota caused a readable 409 while
 its existing data stayed readable. This is not a capacity benchmark or a new
 six-model accuracy/long-training certification.
 
+## Interrupted ZIP imports
+
+Refresh Dataset to recover an interrupted import. The owner-only list
+(`GET /api/datasets?includePending=true`) returns pending IDs, not upload
+tokens. Resume with `POST /api/datasets/import` and `{"importId":"..."}`;
+the original collection, version, hash and write lease checks still apply.
+`DELETE /api/datasets/imports/{id}` discards only a pending stage before
+the destination exists. A cancelled version number stays reserved. After a
+rename, resume instead: never delete a destination to clear an intent.
+If ownership or a hash cannot be verified, preserve the files for inspection.
+Pending imports block account transfer or removal until resolved.
+The 30-minute ZIP preview expiry applies only before a version is reserved.
+Both the periodic sweep and the next upload check the pending intent under
+the same token lock as import. A failed Clear keeps the preview retryable.
+
+Mask R-CNN reviews page by the box/mask summary written to
+`evaluation_images.detection_summary`. A damaged JSONL detail affects only
+that image. Rows with no summary retain their original outcome; re-evaluate
+for separate box/mask filters rather than inferring historic results.
+
+DeepLab COCO exports number polygon categories from 1 across splits, with
+0 for background and 255 for ignored pixels. The checkpoint carries this
+mapping separately from the full source category list. For older exports
+only complete, unambiguous recorded mappings can be used for evaluation;
+do not rewrite old checkpoints or infer IDs from a sampled preview.
+
 ## Owned data
 
 An owner's usage must include all of these, including temporary or retained
@@ -123,11 +149,43 @@ files, before a 20 GiB hard limit can be enabled:
 - Files and database records from the older in-app Annotation system, even if
   the deployed UI now uses Label Studio.
 
-Map existing paths to owners using authoritative database records. A deleted
-Label Studio project can still have files on disk; retain and account for them
+Map existing paths to owners using authoritative database records. For legacy
+soft-deleted projects, files may remain on disk; retain and account for them
 until their ownership and cleanup policy are verified. Preserve unmatched,
 missing, shared, hard-linked or otherwise ambiguous paths for manual review.
 Never infer that a file is safe to delete from an absent UI entry alone.
+
+## Permanent Label Studio project deletion
+
+Deleting a Label Studio project in Project Settings uses **direct permanent
+deletion** (with typed project-name confirmation in Label Studio):
+
+- The internal `prepare-deletion` call checks **all** queued/running operations
+  under the same project lock as create/retry. A non-null `delete_requested_at`
+  blocks new uploads, transfers, retries and preview imports. Label Studio
+  also refuses deletion during active upload leases.
+- Label Studio records pending media cleanup in the same transaction as
+  deleting the project. Files stay in place until the outer commit succeeds.
+- Label Studio then calls `POST /internal/label-studio/projects/{remote_id}/deleted`
+  on the AILAB backend, which validates ownership, guards against active
+  operations, idempotently marks `label_studio_projects.deleted_at`, cleans
+  unaccepted `.label-studio-previews`, `.label-studio-uploads`, and non-active
+  `WORK_DIR` entries for that project, and triggers `ledger.trim_idle` +
+  storage breakdown reconciliation.
+- Datasets already published back to `DATASET_DIR/.owners/...` (and downstream
+  training runs, evaluations, and Model Apps) are independent copies and are
+  **never** removed when a Label Studio project is deleted.
+- Existing legacy soft-deleted projects created prior to this change are left
+  untouched on disk and require explicit operator/user approval before cleanup.
+- If the callback fails, the Label Studio worker reconciles reservations
+  older than a minute on the five-minute sweep. It retries confirmed deletes
+  and unlocks rolled-back projects. A bridge failure is not proof of deletion.
+
+Rollout: pause project deletion, drain affected workers, apply the additive
+backend schema with `python -m scripts.apply_schema` and Label Studio migration
+`ailab.0002` (normal startup), then update both apps and the Label Studio and
+compute workers together. Before rolling back, resolve outstanding deletion
+reservations and media receipts. Leave additive columns/tables in place.
 
 On the inspection date the database contained 27 datasets, 58 runs, seven
 active Label Studio projects, and one legacy Annotation project with 201 image

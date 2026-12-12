@@ -52,13 +52,21 @@ def breakdown(root, projects, attributes=_attributes):
     return totals
 
 
-def reconcile():
+def reconcile(owner_id: str | None = None):
     from resource_repository import resource_repository as registry
     from storage_service import enabled, ledger
     if not enabled():
         return
     with registry._connect() as connection:
-        rows = connection.execute("select owner_user_id,project_id from storage_accounts where state='ready'").fetchall()
+        if owner_id is not None:
+            rows = connection.execute(
+                "select owner_user_id,project_id from storage_accounts where state='ready' and owner_user_id=%s",
+                (owner_id,),
+            ).fetchall()
+        else:
+            rows = connection.execute("select owner_user_id,project_id from storage_accounts where state='ready'").fetchall()
+    if not rows:
+        return
     totals = breakdown(Path(os.environ.get('STORAGE_INVENTORY_ROOT', '/userdata-readonly')),
                        {row['project_id']: row['owner_user_id'] for row in rows})
     with registry._connect() as connection:

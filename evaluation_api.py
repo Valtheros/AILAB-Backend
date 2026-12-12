@@ -133,21 +133,28 @@ def delete_evaluation(evaluation_id: uuid.UUID, request: Request):
 
 @router.get('/evaluations/{evaluation_id}/images')
 def evaluation_images(evaluation_id: uuid.UUID, request: Request,
-                      outcome: Literal['all', 'correct', 'incorrect', 'error', 'fp', 'fn'] = 'all',
+                      outcome: Literal['all', 'correct', 'incorrect', 'error', 'fp', 'fn', 'box_incorrect', 'mask_incorrect'] = 'all',
                       sort: Literal['ordinal', 'score'] = 'ordinal', offset: int = Query(default=0, ge=0),
                       limit: int = Query(default=48, ge=1, le=100)):
     row = _evaluation(owner(request)['id'], evaluation_id)
     if row['status'] not in {'completed', 'partial'}:
         raise PublicError('RESULT_NOT_READY', 'Evaluation images are not ready.', status=409)
-    condition = (' and fp_count>0' if outcome == 'fp' else ' and fn_count>0' if outcome == 'fn'
-                 else '' if outcome == 'all' else ' and outcome=%s')
-    args = [evaluation_id] + ([] if outcome in {'all', 'fp', 'fn'} else [outcome])
     order = 'score asc nulls last,ordinal' if sort == 'score' else 'ordinal'
+    conditions = {
+        'all': '', 'fp': ' and fp_count>0', 'fn': ' and fn_count>0',
+        'box_incorrect': " and detection_summary->>'boxOutcome'='incorrect'",
+        'mask_incorrect': " and detection_summary->>'maskOutcome'='incorrect'",
+    }
+    condition = conditions.get(outcome, ' and outcome=%s')
+    args = [evaluation_id] if outcome in conditions else [evaluation_id, outcome]
     with registry._connect() as connection:
         total = connection.execute(f'select count(*) as count from evaluation_images where evaluation_id=%s{condition}', args).fetchone()['count']
-        items = connection.execute(f'''select ordinal,filename,outcome,score,fp_count,fn_count from evaluation_images where evaluation_id=%s{condition}
+        items = connection.execute(f'''select ordinal,filename,outcome,score,fp_count,fn_count,detection_summary
+                                     from evaluation_images where evaluation_id=%s{condition}
                                      order by {order} limit %s offset %s''', [*args, limit, offset]).fetchall()
-    return {'images': [dict(item) for item in items], 'total': total, 'offset': offset, 'limit': limit}
+    for item in items:
+        item.update(item.pop('detection_summary') or {})
+    return {'images': items, 'total': total, 'offset': offset, 'limit': limit}
 
 
 @router.get('/evaluations/{evaluation_id}/images/{ordinal}')

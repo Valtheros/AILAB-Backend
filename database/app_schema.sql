@@ -131,6 +131,7 @@ create index if not exists idx_training_tasks_created_by on training_tasks(creat
 create unique index if not exists idx_datasets_owner_slug on datasets(owner_user_id, slug) where owner_user_id is not null;
 create unique index if not exists idx_tasks_owner_slug on training_tasks(owner_user_id, run_slug) where owner_user_id is not null;
 create index if not exists idx_tasks_dataset_status on training_tasks(dataset_id, status);
+create index if not exists idx_training_tasks_owner_updated on training_tasks(owner_user_id, updated_at desc);
 
 do $$
 begin

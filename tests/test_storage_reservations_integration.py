@@ -101,7 +101,7 @@ class StorageReservationsIntegrationTests(unittest.TestCase):
             stack.enter_context(patch.dict(os.environ, {'STORAGE_ENFORCEMENT': 'true', 'COMPUTE_ENABLED': 'true', 'STORAGE_LEASE_DIR': str(leases)}))
             for module, values in ((storage_service, {'STORAGE_DIR': storage, 'ledger': self.ledger}),
                                    (storage_transfer, {'DATASET_DIR': datasets, 'RUNS_DIR': runs, 'STORAGE_DIR': storage, 'ledger': self.ledger}),
-                                   (resource_repository, {'DATASET_DIR': datasets})):
+                                   (resource_repository, {'DATASET_DIR': datasets, 'RUNS_DIR': runs})):
                 for name, value in values.items():
                     stack.enter_context(patch.object(module, name, value))
             self.operator.roots = {'dataset': datasets, 'runs': runs, 'storage': storage}

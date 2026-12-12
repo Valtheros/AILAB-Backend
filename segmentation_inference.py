@@ -127,13 +127,29 @@ def _build_mask_rcnn(config: dict, num_classes: int):
     return model
 
 
+def _semantic_labels(config: dict) -> list:
+    metadata = (config or {}).get("dataset_metadata") or {}
+    coco = metadata.get("coco") or {}
+    if "semantic_masks" not in metadata.get("formats", []) and coco.get("polygon_mask_annotations"):
+        if "polygon_classes" in coco:
+            return coco["polygon_classes"]
+        # Older COCO exporters numbered only annotated categories. Never infer
+        # that order from a sampled preview or a deduplicated list of names.
+        ids, names = coco.get("used_category_ids"), coco.get("used_classes")
+        if (not metadata.get("validation_deferred") and ids and names and len(ids) == len(names)
+                and coco["polygon_mask_annotations"] == coco.get("box_annotations")):
+            return names
+        return []
+    return metadata.get("classes") or []
+
+
 def _semantic_class_names(config: dict, num_classes: int) -> list[str]:
     """DeepLabV3+ does not store class names; recover them from the job config.
 
     By convention class 0 is background and the dataset's declared classes fill
     indices 1..N. Missing entries fall back to a generic label.
     """
-    declared = list((config or {}).get("dataset_metadata", {}).get("classes") or [])
+    declared = list(_semantic_labels(config))
     names = ["background"] + declared
     if len(names) < num_classes:
         names += [f"class {i}" for i in range(len(names), num_classes)]
@@ -141,8 +157,7 @@ def _semantic_class_names(config: dict, num_classes: int) -> list[str]:
 
 
 def _semantic_classes_verified(config: dict, num_classes: int) -> bool:
-    metadata = (config or {}).get('dataset_metadata')
-    declared = metadata.get('classes') if isinstance(metadata, dict) else None
+    declared = _semantic_labels(config)
     if not isinstance(declared, list) or len(declared) != num_classes - 1:
         return False
     if not all(isinstance(name, str) for name in declared):
@@ -183,6 +198,7 @@ def _load_deeplabv3plus(run_dir: Path, device: str | None = None) -> dict[str, A
         "model": model,
         "classes": _semantic_class_names(config, num_classes),
         "class_schema_verified": _semantic_classes_verified(config, num_classes),
+        "ignore_index": int(args.get("ignore_index", 255)),
         "num_classes": num_classes,
         "image_size": image_size,
         "device": str(device),

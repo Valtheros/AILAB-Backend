@@ -34,6 +34,45 @@ class EvaluationIntegrationTests(unittest.TestCase):
             connection.execute('truncate compute_jobs,compute_nodes,training_tasks,"user" cascade')
             connection.execute("insert into \"user\"(id,email) values('alice','alice@test.invalid')")
 
+    def test_box_and_mask_filters_page_without_decoding_details_and_preserve_legacy(self):
+        import evaluation_api
+        from starlette.requests import Request
+        request = Request({'type': 'http', 'headers': [(b'x-user-id', b'alice')]})
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            dataset = registry.upsert_dataset('alice', 'alice@test.invalid', 'sample', str(root), {})
+            eid = uuid.uuid4()
+            with registry._connect() as connection:
+                run = connection.execute("""insert into training_tasks(owner_user_id,created_by,run_slug,task_type,model_type,status)
+                    values('alice','alice','run','segmentation','mask_rcnn','completed') returning id""").fetchone()
+                connection.execute("""insert into evaluations(id,owner_user_id,run_id,dataset_version_id,origin,status,result_path)
+                    values(%s,'alice',%s,%s,'manual','completed',%s)""",
+                    (eid, run['id'], dataset['id'], str(root / 'evaluations' / str(eid) / 'report.json')))
+            writer = evaluation_executor.EvaluationWriter(
+                {'id': uuid.uuid4(), 'payload': {'evaluation_id': eid}, 'dispatch_token': uuid.uuid4()}, root, root)
+            self.addCleanup(writer.close)
+            for i in range(100):
+                writer.add(root / f'{i}.png', 'incorrect', None, {'boxOutcome': 'correct', 'maskOutcome': 'incorrect',
+                           'maskCounts': {'fp': 1, 'fn': 0}, 'predictions': []})
+            writer.add(root / 'legacy.png', 'incorrect', None, {'counts': {'fp': 1}})
+            result = writer.finish({})
+            with (result.parent / 'images.jsonl').open('r+b') as stream:
+                stream.write(b'!')
+            with patch.object(evaluation_api, 'RUNS_DIR', root):
+                with patch.object(Path, 'open', side_effect=AssertionError('listing read a detail file')):
+                    def listing(outcome, offset=0):
+                        return evaluation_api.evaluation_images(eid, request, outcome, offset=offset, limit=1)
+                    self.assertEqual(listing('box_incorrect')['total'], 0)
+                    self.assertNotIn('maskCounts', listing('all', 100)['images'][0])
+                    page = listing('mask_incorrect', 99)
+                    self.assertEqual(page['total'], 100)
+                    self.assertEqual([item['ordinal'] for item in page['images']], [99])
+                    self.assertEqual(page['images'][0]['maskCounts']['fp'], 1)
+                with self.assertRaises(evaluation_api.PublicError) as err:
+                    evaluation_api.evaluation_image(eid, 0, request)
+                self.assertEqual(err.exception.status, 410)
+                self.assertEqual(evaluation_api.evaluation_image(eid, 1, request)['boxOutcome'], 'correct')
+
     def test_evaluation_persists_results_and_source_hash_in_postgres(self):
         import torch
 

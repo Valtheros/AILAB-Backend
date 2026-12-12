@@ -145,6 +145,90 @@ class EvaluationDetectionTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'training or validation'):
                 _yolo_test_data(root, ['car'])
 
+    def test_mask_rcnn_marks_image_incorrect_when_box_matches_but_mask_fails(self):
+        class BoxOnlyDetector:
+            def __init__(self):
+                self.roi_heads = SimpleNamespace()
+
+            def __call__(self, images):
+                # Perfect bounding box [1,1,5,5] matching GT, but disjoint mask at [5:8,5:8].
+                mask = torch.zeros((1, 1, 8, 8))
+                mask[:, :, 5:8, 5:8] = 1
+                return [{
+                    'boxes': torch.tensor([[1., 1., 5., 5.]]),
+                    'labels': torch.tensor([1]),
+                    'scores': torch.tensor([.9]),
+                    'masks': mask,
+                }]
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / 'test').mkdir()
+            Image.new('RGB', (8, 8), 'black').save(root / 'test' / 'a.png')
+            Image.new('RGB', (8, 8), 'white').save(root / 'test' / 'empty.png')
+            gt_mask = np.zeros((8, 8), dtype=np.uint8)
+            gt_mask[1:5, 1:5] = 1
+            encoded_gt = coco_mask.encode(np.asfortranarray(gt_mask))
+            crowd_mask = np.zeros((8, 8), dtype=np.uint8)
+            crowd_mask[0:1, 0:1] = 1
+            encoded_crowd = coco_mask.encode(np.asfortranarray(crowd_mask))
+            document = {
+                'images': [
+                    {'id': 1, 'file_name': 'a.png', 'width': 8, 'height': 8},
+                    {'id': 2, 'file_name': 'empty.png', 'width': 8, 'height': 8},
+                ],
+                'categories': [{'id': 1, 'name': 'car'}],
+                'annotations': [
+                    {'id': 1, 'image_id': 1, 'category_id': 1, 'bbox': [1, 1, 4, 4], 'area': 16, 'iscrowd': 0,
+                     'segmentation': {'size': encoded_gt['size'], 'counts': encoded_gt['counts'].decode()}},
+                    {'id': 2, 'image_id': 2, 'category_id': 1, 'bbox': [0, 0, 1, 1], 'area': 1, 'iscrowd': 1,
+                     'segmentation': {'size': encoded_crowd['size'], 'counts': encoded_crowd['counts'].decode()}},
+                ],
+            }
+            (root / 'test' / '_annotations.coco.json').write_text(json.dumps(document))
+            box_only_model = BoxOnlyDetector()
+            writer = MagicMock()
+            writer.save_mask.side_effect = lambda kind, mask: f'{kind}.png'
+            writer.add.side_effect = lambda source, outcome, score, detail, **kwargs: json.dumps(detail, allow_nan=False)
+
+            calls = [0]
+
+            def detect_call(images):
+                calls[0] += 1
+                if calls[0] == 1:
+                    return box_only_model(images)
+                return [{'boxes': torch.empty((0, 4)), 'labels': torch.empty((0,), dtype=torch.long),
+                         'scores': torch.empty((0,)), 'masks': torch.empty((0, 1, 8, 8))}]
+
+            class CallableModel:
+                roi_heads = SimpleNamespace()
+
+                def __call__(self, images):
+                    return detect_call(images)
+
+            entry = {'kind': 'instance', 'model': CallableModel(), 'classes': ['car'], 'device': 'cpu'}
+
+            with patch('segmentation_inference.load_segmenter', return_value=entry):
+                result = evaluate_detection({}, root, {'formats': ['coco_instances']}, root, 'mask_rcnn',
+                                            writer, 'cpu', MagicMock())
+
+            self.assertAlmostEqual(result['metrics']['boxes']['map50'], 1.0)
+            self.assertEqual(result['metrics']['masks']['map50'], 0.0)
+            first_call = writer.add.call_args_list[0]
+            self.assertEqual(first_call.args[1], 'incorrect')
+            self.assertEqual(first_call.kwargs['fp'], 1)
+            self.assertEqual(first_call.kwargs['fn'], 1)
+            detail = first_call.args[3]
+            self.assertEqual(detail['boxCounts'], {'tp': 1, 'fp': 0, 'fn': 0})
+            self.assertEqual(detail['maskCounts'], {'tp': 0, 'fp': 1, 'fn': 1})
+            self.assertEqual(detail['boxOutcome'], 'correct')
+            self.assertEqual(detail['maskOutcome'], 'incorrect')
+            # Second image has only an iscrowd=1 annotation and 0 predictions -> correct.
+            second_call = writer.add.call_args_list[1]
+            self.assertEqual(second_call.args[1], 'correct')
+            self.assertEqual(second_call.kwargs['fp'], 0)
+            self.assertEqual(second_call.kwargs['fn'], 0)
+
 
 if __name__ == '__main__':
     unittest.main()

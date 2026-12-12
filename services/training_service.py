@@ -272,6 +272,9 @@ class TrainingService:
                 self._assert_dataset_matches_model(dataset_path, model_type, task_type, extra_args=extra_args or {})
                 prepared_dataset = prepare_dataset_for_model(dataset_path, model_type, extra_args=extra_args or {})
                 dataset_metadata = prepared_dataset["metadata"]
+                if model_type == "deeplabv3plus" and "semantic_masks" not in dataset_metadata["formats"]:
+                    # COCO polygons are remapped to 1..N; 0 is always background.
+                    extra_args = {**(extra_args or {}), "num_classes": len(dataset_metadata["classes"]) + 1, "ignore_index": 255}
                 if label_schema.get("origin") == "label_studio":
                     dataset_metadata["label_schema"] = label_schema
                 worker_dataset_path = Path(prepared_dataset["dataset_path"])
@@ -348,6 +351,7 @@ class TrainingService:
             "task_type": task_type,
             "queue": queue_name,
             "created_by": owner_id,
+            "storage_path": str(project_dir),
         }
         if owner_email:
             job_meta["created_by_email"] = owner_email
@@ -520,16 +524,35 @@ class TrainingService:
         if status == "not_found":
             return {"job_id": job_id, "status": status, "project_name": None, "logs": "", "metrics": []}
         project_name = None
+        owner_id = None
+        storage_path = None
         record = compute.training_record(job_id)
         if record:
-            project_name = record['run_slug']
+            project_name = record["run_slug"]
+            owner_id = record.get("owner_user_id")
+            storage_path = record.get("storage_path")
         elif self.redis:
             try:
                 job = Job.fetch(job_id, connection=self.redis)
                 project_name = job.meta.get("project_name")
+                owner_id = job.meta.get("created_by")
+                storage_path = job.meta.get("storage_path")
+                if not storage_path and job.meta.get("log_path"):
+                    storage_path = str(Path(job.meta["log_path"]).parent)
             except Exception:
                 pass
-        metrics = self.get_training_metrics(project_name) if project_name else []
+        if project_name and resource_repository.enabled and (not owner_id or not storage_path):
+            if not owner_id:
+                owner_id = resource_repository.get_run_owner_by_job(job_id)
+            if owner_id and not storage_path:
+                run_record = resource_repository.get_run(str(owner_id), project_name)
+                if run_record:
+                    storage_path = run_record.get("storage_path")
+        metrics = (
+            self.get_training_metrics(project_name, owner_id=owner_id, storage_path=storage_path)
+            if project_name and (owner_id or storage_path or not resource_repository.enabled)
+            else []
+        )
         log_path = None
         try:
             log_path = self._job_log_path(job_id)
@@ -565,6 +588,40 @@ class TrainingService:
         except Exception as exc:
             raise RuntimeError(f"Could not stop job {job_id}: {exc}")
 
+    @staticmethod
+    def _collect_run_files(project_dir: Path) -> tuple[list[dict[str, Any]], bool]:
+        files = []
+        files_truncated = False
+        for path in project_dir.rglob("*"):
+            if path.is_file():
+                if len(files) >= MAX_RUN_FILES_RETURNED:
+                    files_truncated = True
+                    break
+                files.append(
+                    {
+                        "path": str(path.relative_to(project_dir)).replace("\\", "/"),
+                        "name": path.name,
+                        "size": path.stat().st_size,
+                    }
+                )
+        return files, files_truncated
+
+    def get_run_artifacts(self, row: dict[str, Any] | None) -> dict[str, Any] | None:
+        if not row or not row.get("run_slug") or not row.get("owner_user_id"):
+            return None
+        run_slug = str(row["run_slug"])
+        owner_id = str(row["owner_user_id"])
+        project_dir = resolve_run_dir(self.runs_dir, run_slug, owner_id, row.get("storage_path"))
+        if not project_dir.is_dir():
+            return {"files": [], "files_truncated": False, "latest_metrics": None}
+        files, files_truncated = self._collect_run_files(project_dir)
+        metrics = self.get_training_metrics(run_slug, owner_id=owner_id, storage_path=project_dir)
+        return {
+            "files": files,
+            "files_truncated": files_truncated,
+            "latest_metrics": metrics[-1] if metrics else None,
+        }
+
     def list_runs(self, owner_id: str | None = None) -> list[dict[str, Any]]:
         if not owner_id:
             return []
@@ -597,20 +654,7 @@ class TrainingService:
             if project_dir.name in runs_by_slug:
                 continue
 
-            files = []
-            files_truncated = False
-            for path in project_dir.rglob("*"):
-                if path.is_file():
-                    if len(files) >= MAX_RUN_FILES_RETURNED:
-                        files_truncated = True
-                        break
-                    files.append(
-                        {
-                            "path": str(path.relative_to(project_dir)).replace("\\", "/"),
-                            "name": path.name,
-                            "size": path.stat().st_size,
-                        }
-                    )
+            files, files_truncated = self._collect_run_files(project_dir)
 
             latest_metrics = None
             metrics = self.get_training_metrics(project_dir.name, owner_id=owner_id, storage_path=project_dir)

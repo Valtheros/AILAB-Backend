@@ -16,6 +16,7 @@ create table if not exists label_studio_projects (
 create index if not exists label_studio_projects_owner on label_studio_projects(owner_user_id);
 alter table label_studio_projects add column if not exists published_revision bigint;
 alter table label_studio_projects add column if not exists reserved_version integer not null default 0;
+alter table label_studio_projects add column if not exists delete_requested_at timestamptz;
 create table if not exists label_studio_operations (
   id uuid primary key default gen_random_uuid(),
   project_id uuid not null references label_studio_projects(id) on delete restrict,

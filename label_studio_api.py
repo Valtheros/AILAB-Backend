@@ -11,7 +11,7 @@ import stat
 from pathlib import Path
 from typing import Literal
 
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, Body, HTTPException, Request
 from starlette.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse
 from fastapi.routing import APIRoute
@@ -90,7 +90,7 @@ def label_storage(request_id: uuid.UUID, action: Literal['reserve', 'release'], 
                 values(%s,%s,%s,%s,%s) on conflict do nothing''',
                 (payload.externalId, user['id'], payload.project, payload.name, payload.kind))
             owned = c.execute('''select 1 from label_studio_projects where id=%s and owner_user_id=%s
-                and ls_project_id=%s and deleted_at is null''', (payload.externalId, user['id'], payload.project)).fetchone()
+                and ls_project_id=%s and deleted_at is null and delete_requested_at is null''', (payload.externalId, user['id'], payload.project)).fetchone()
             if not owned:
                 raise HTTPException(404, 'Project not found.')
         ledger.reserve(user['id'], key, 'label_upload', payload.requiredBytes)
@@ -146,6 +146,61 @@ def studio_operations(remote_id: int, request: Request):
     return {'operations': [jobs.public_operation(r) for r in rows]}
 
 
+class ProjectDeletedInput(BaseModel):
+    owner_user_id: str | None = None
+    ls_project_id: StrictInt | None = None
+    external_id: uuid.UUID | None = None
+    permanent: bool = True
+
+
+@internal_router.post('/projects/{remote_id}/prepare-deletion')
+def prepare_project_deletion(remote_id: int, request: Request):
+    user = bridge_owner(request)
+    item = json.loads(request.headers.get('x-label-project', '{}'))
+    if not isinstance(item, dict) or item.get('id') != remote_id or not all(
+        isinstance(item.get(key), str) for key in ('external_id', 'name', 'kind')
+    ):
+        raise HTTPException(400, 'Invalid project metadata.')
+    project_id = uuid.UUID(item['external_id'])
+    with registry._connect() as c:
+        # A cancelled creation may not have made its first upload yet.
+        c.execute('''insert into label_studio_projects(id,owner_user_id,ls_project_id,name,kind)
+                     values(%s,%s,%s,%s,%s) on conflict do nothing''',
+                  (project_id, user['id'], remote_id, item['name'], item['kind']))
+        project = c.execute('''select id from label_studio_projects where id=%s and owner_user_id=%s
+                               and ls_project_id=%s and deleted_at is null for update''',
+                            (project_id, user['id'], remote_id)).fetchone()
+        if not project:
+            raise HTTPException(409, 'Project ownership or deletion state changed.')
+        if c.execute("""select 1 from label_studio_operations where project_id=%s
+                        and status in ('queued','running') limit 1""", (project_id,)).fetchone():
+            raise HTTPException(409, 'Cancel or finish active Label Studio operations before deleting this project.')
+        c.execute('update label_studio_projects set delete_requested_at=now() where id=%s', (project_id,))
+    return {'prepared': True}
+
+
+@internal_router.post('/projects/{remote_id}/deleted')
+def studio_project_deleted(remote_id: int, request: Request, body: ProjectDeletedInput | None = Body(default=None)):
+    user = bridge_owner(request)
+    raw_header = request.headers.get('x-label-project')
+    if raw_header:
+        try:
+            header_item = json.loads(raw_header)
+        except ValueError as exc:
+            raise HTTPException(400, 'Invalid project metadata.') from exc
+        if not isinstance(header_item, dict):
+            raise HTTPException(400, 'Invalid project metadata.')
+        if header_item.get('id') is not None and header_item.get('id') != remote_id:
+            raise HTTPException(400, 'Project mismatch.')
+    if body and body.owner_user_id is not None and body.owner_user_id != user['id']:
+        raise HTTPException(403, 'Project owner mismatch.')
+    if body and body.ls_project_id is not None and body.ls_project_id != remote_id:
+        raise HTTPException(400, 'Project mismatch.')
+
+    cleaned = jobs.finish_project_deletion(user['id'], remote_id, body.external_id if body else None)
+    return {'deleted': True, 'cleanedOperations': cleaned}
+
+
 @internal_router.post('/projects/{remote_id}/operations/{operation_id}/{action}')
 def studio_operation_action(remote_id: int, operation_id: uuid.UUID, action: Literal['retry', 'cancel'], request: Request):
     user = bridge_owner(request)
@@ -191,7 +246,7 @@ def owner(request):
 def project_for(subject, project_id):
     with registry._connect() as c:
         row = c.execute('select * from label_studio_projects where owner_user_id=%s and id=%s and deleted_at is null', (subject, project_id)).fetchone()
-    if not row:
+    if not row or row.get('delete_requested_at'):
         raise FileNotFoundError('Project not found.')
     return dict(row)
 

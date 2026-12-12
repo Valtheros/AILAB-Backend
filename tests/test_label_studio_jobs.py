@@ -186,16 +186,19 @@ class QueueDurabilityTests(unittest.TestCase):
     def test_cleanup_continues_after_bridge_error_and_clears_404_snapshots(self):
         op_fail = {'id': '11111111-1111-1111-1111-111111111111', 'owner_user_id': 'alice', 'snapshot_id': 's1', 'upload_path': None}
         op_404 = {'id': '22222222-2222-2222-2222-222222222222', 'owner_user_id': 'bob', 'snapshot_id': 's2', 'upload_path': None}
+        expired_conn = MagicMock()
+        expired_conn.execute.return_value.fetchall.return_value = []
         list_conn = MagicMock()
         list_conn.execute.return_value.fetchall.return_value = [{'id': op_fail['id']}, {'id': op_404['id']}]
         conn_1 = MagicMock()
         conn_1.execute.return_value.fetchone.return_value = op_fail
         conn_2 = MagicMock()
         conn_2.execute.return_value.fetchone.return_value = op_404
-        contexts = [MagicMock(), MagicMock(), MagicMock()]
-        contexts[0].__enter__.return_value = list_conn
-        contexts[1].__enter__.return_value = conn_1
-        contexts[2].__enter__.return_value = conn_2
+        contexts = [MagicMock(), MagicMock(), MagicMock(), MagicMock()]
+        contexts[0].__enter__.return_value = expired_conn
+        contexts[1].__enter__.return_value = list_conn
+        contexts[2].__enter__.return_value = conn_1
+        contexts[3].__enter__.return_value = conn_2
 
         def fake_bridge(_owner, _action, payload):
             if payload['snapshot'] == 's1':
@@ -213,16 +216,54 @@ class QueueDurabilityTests(unittest.TestCase):
 
     def test_periodic_maintenance_isolates_failures_and_updates_timers_independently(self):
         called = []
-        next_cleanup, next_index, next_reconcile = jobs.run_periodic_maintenance(
-            1000.0, 0.0, 0.0, 0.0,
-            cleanup_fn=lambda: (_ for _ in ()).throw(RuntimeError('cleanup boom')),
-            cleanup_indexes_fn=lambda: called.append('indexes'),
-            reconcile_fn=lambda: called.append('reconcile'),
-        )
-        self.assertEqual(called, ['indexes', 'reconcile'])
-        self.assertEqual(next_cleanup, 1060.0)
-        self.assertEqual(next_index, 4600.0)
-        self.assertEqual(next_reconcile, 1300.0)
+        with patch.object(jobs, '_NEXT_STAGED_CLEANUP', 0.0), \
+             patch.object(jobs, 'reconcile_project_deletions', side_effect=lambda: called.append('deletions')):
+            next_cleanup, next_index, next_reconcile = jobs.run_periodic_maintenance(
+                1000.0, 0.0, 0.0, 0.0,
+                cleanup_fn=lambda: (_ for _ in ()).throw(RuntimeError('cleanup boom')),
+                cleanup_indexes_fn=lambda: called.append('indexes'),
+                reconcile_fn=lambda: called.append('reconcile'),
+                cleanup_staged_fn=lambda: called.append('staged'),
+            )
+            self.assertEqual(called, ['staged', 'indexes', 'deletions', 'reconcile'])
+            self.assertEqual(next_cleanup, 1060.0)
+            self.assertEqual(next_index, 4600.0)
+            self.assertEqual(next_reconcile, 1300.0)
+            self.assertEqual(jobs._NEXT_STAGED_CLEANUP, 1600.0)
+
+    def test_cleanup_staged_uploads_skips_pending_import_intent_hashes(self):
+        import hashlib
+        import json
+        from staged_uploads import StagedUploadStore
+
+        with tempfile.TemporaryDirectory() as folder:
+            datasets = Path(folder) / 'datasets'
+            scratch = Path(folder) / 'scratch'
+            for name in ('keep', 'drop'):
+                (scratch / name / 'train' / 'cat').mkdir(parents=True)
+                (scratch / name / 'train' / 'cat' / 'img.jpg').write_bytes(b'img')
+            store = StagedUploadStore(datasets)
+            keep_token = store.create('alice', 'keep', scratch / 'keep', {})['token']
+            drop_token = store.create('alice', 'drop', scratch / 'drop', {})['token']
+            for token in (keep_token, drop_token):
+                manifest_path = store.owner_root('alice') / token / 'manifest.json'
+                data = json.loads(manifest_path.read_text(encoding='utf-8'))
+                data['expires_at'] = 0
+                manifest_path.write_text(json.dumps(data), encoding='utf-8')
+
+            keep_hash = hashlib.sha256(keep_token.encode('ascii')).hexdigest()
+            context = MagicMock()
+            def lookup(sql, args):
+                self.assertIn("status='pending'", sql)
+                return MagicMock(fetchone=lambda: args == ('alice', keep_hash))
+            context.__enter__.return_value.execute.side_effect = lookup
+            with patch.object(jobs, 'DATASET_DIR', datasets), \
+                 patch.object(type(jobs.registry), 'enabled', new_callable=unittest.mock.PropertyMock, return_value=True), \
+                 patch.object(jobs.registry, '_connect', return_value=context):
+                jobs.cleanup_staged_uploads()
+
+            self.assertTrue((store.owner_root('alice') / keep_token).is_dir())
+            self.assertFalse((store.owner_root('alice') / drop_token).exists())
 
     def test_run_cancels_queued_operation_when_user_is_banned(self):
         context = MagicMock()

@@ -47,7 +47,7 @@ def list_apps(request: Request):
     subject = owner(request)['id']
     with registry._connect() as c:
         rows = c.execute('select * from model_apps where owner_user_id=%s order by created_at desc', (subject,)).fetchall()
-        return {'apps': [service.describe(c, row, managing=True) for row in rows]}
+        return {'apps': service.describe_many(c, rows, managing=True)}
 
 
 @management_router.post('', status_code=201)

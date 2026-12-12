@@ -105,3 +105,269 @@ class QaRegressionTests(unittest.TestCase):
         with patch.object(type(main.resource_repository), 'enabled', new_callable=PropertyMock, return_value=True), \
              patch.object(main.resource_repository, '_connect', return_value=connection):
             self.assertEqual(main._require_request_user_id(request), 'alice')
+
+    def test_job_events_never_emits_empty_metrics_regression(self):
+        import asyncio
+        import json
+
+        request = Request({'type': 'http', 'headers': [(b'x-user-id', b'alice')]})
+        snapshots = [
+            {'job_id': 'job-1', 'status': 'running', 'project_name': 'run-1', 'logs': '', 'log_offset': 0,
+             'metrics': [{'epoch': '1', 'train/loss': '0.5'}]},
+            {'job_id': 'job-1', 'status': 'running', 'project_name': 'run-1', 'logs': '', 'log_offset': 0,
+             'metrics': []},
+            {'job_id': 'job-1', 'status': 'exited', 'project_name': 'run-1', 'logs': '', 'log_offset': 0,
+             'metrics': [{'epoch': '1', 'train/loss': '0.5'}, {'epoch': '2', 'train/loss': '0.3'}]},
+        ]
+
+        async def collect():
+            with patch.object(main, '_assert_job_visible'), \
+                 patch.object(main.training_service, 'get_job_snapshot', side_effect=snapshots), \
+                 patch.object(main.training_service, 'read_job_log_chunk', return_value=('', 0, False)), \
+                 patch.object(main.asyncio, 'sleep', return_value=None):
+                response = await main.job_events('job-1', request)
+                chunks = []
+                async for chunk in response.body_iterator:
+                    chunks.append(chunk if isinstance(chunk, str) else chunk.decode('utf-8'))
+                return ''.join(chunks)
+
+        raw_stream = asyncio.run(collect())
+        events = []
+        for frame in raw_stream.strip().split('\n\n'):
+            lines = frame.splitlines()
+            event_name = next((line[7:] for line in lines if line.startswith('event: ')), '')
+            data_line = next((line[6:] for line in lines if line.startswith('data: ')), '{}')
+            events.append((event_name, json.loads(data_line)))
+
+        metric_events = [data['metrics'] for name, data in events if name == 'metrics']
+        self.assertEqual(len(metric_events), 1)
+        self.assertEqual(len(metric_events[0]), 2)
+        self.assertEqual(events[-1], ('end', {'status': 'exited'}))
+
+    def test_discard_staged_upload_enforces_validation_intent_conflict_and_ownership(self):
+        from staged_uploads import StagedUploadStore
+
+        with tempfile.TemporaryDirectory() as temp:
+            datasets = Path(temp) / 'datasets'
+            scratch = Path(temp) / 'scratch'
+            (scratch / 'ds' / 'train' / 'cat').mkdir(parents=True)
+            (scratch / 'ds' / 'train' / 'cat' / 'img.jpg').write_bytes(b'img')
+            store = StagedUploadStore(datasets)
+            token = store.create('alice', 'ds', scratch / 'ds', {})['token']
+
+            alice_req = Request({'type': 'http', 'headers': [(b'x-user-id', b'alice')]})
+            bob_req = Request({'type': 'http', 'headers': [(b'x-user-id', b'bob')]})
+
+            with patch.object(main, '_require_request_user_id', side_effect=lambda req: req.headers['x-user-id']), \
+                 patch.object(main, 'DATASET_DIR', datasets), \
+                 patch.object(main, 'staged_uploads', store), \
+                 patch.object(type(main.resource_repository), 'enabled', new_callable=PropertyMock, return_value=False):
+                # Invalid token -> 400.
+                with self.assertRaises(HTTPException) as bad:
+                    main.discard_staged_upload('../bad', alice_req)
+                self.assertEqual(bad.exception.status_code, 400)
+
+                # Cross-user denial -> does not discard Alice's stage.
+                self.assertEqual(main.discard_staged_upload(token, bob_req), {'ok': True, 'discarded': False})
+                self.assertTrue((store.owner_root('alice') / token).is_dir())
+
+            # Active/pending import intent -> 409 without deleting stage.
+            intent_conn = type('Conn', (), {
+                '__enter__': lambda s: s,
+                '__exit__': lambda s, *_a: None,
+                'execute': lambda s, *_a: type('Res', (), {'fetchone': lambda _s: {'id': 'intent-1'}})(),
+            })()
+            with patch.object(main, '_require_request_user_id', return_value='alice'), \
+                 patch.object(main, 'DATASET_DIR', datasets), \
+                 patch.object(main, 'staged_uploads', store), \
+                 patch.object(type(main.resource_repository), 'enabled', new_callable=PropertyMock, return_value=True), \
+                 patch.object(main.resource_repository, '_connect', return_value=intent_conn):
+                with self.assertRaises(HTTPException) as conflict:
+                    main.discard_staged_upload(token, alice_req)
+                self.assertEqual(conflict.exception.status_code, 409)
+                self.assertTrue((store.owner_root('alice') / token).is_dir())
+
+            # Valid owner delete when no intent exists -> discards & calls trim_idle, idempotent on repeat.
+            empty_conn = type('Conn', (), {
+                '__enter__': lambda s: s,
+                '__exit__': lambda s, *_a: None,
+                'execute': lambda s, *_a: type('Res', (), {'fetchone': lambda _s: None})(),
+            })()
+            with patch.object(main, '_require_request_user_id', return_value='alice'), \
+                 patch.object(main, 'DATASET_DIR', datasets), \
+                 patch.object(main, 'staged_uploads', store), \
+                 patch.object(type(main.resource_repository), 'enabled', new_callable=PropertyMock, return_value=True), \
+                 patch.object(main.resource_repository, '_connect', return_value=empty_conn), \
+                 patch.object(main.storage_service, 'trim_idle') as trim_mock:
+                with patch('staged_uploads.shutil.rmtree', side_effect=PermissionError('denied')):
+                    with self.assertRaises(HTTPException) as clear_failure:
+                        main.discard_staged_upload(token, alice_req)
+                self.assertEqual(clear_failure.exception.status_code, 503)
+                trim_mock.assert_not_called()
+                self.assertTrue((store.owner_root('alice') / token / 'manifest.json').is_file())
+                self.assertEqual(main.discard_staged_upload(token, alice_req), {'ok': True, 'discarded': True})
+                trim_mock.assert_called_once_with('alice')
+                self.assertFalse((store.owner_root('alice') / token).exists())
+                self.assertEqual(main.discard_staged_upload(token, alice_req), {'ok': True, 'discarded': False})
+                self.assertEqual(trim_mock.call_count, 1)
+
+    def test_list_tasks_uses_single_connection_and_skips_results_csv(self):
+        from unittest.mock import MagicMock
+
+        for count in (1, 20):
+            rows = [
+                {
+                    'id': f'00000000-0000-0000-0000-{i:012d}',
+                    'owner_user_id': 'alice',
+                    'display_name': f'Task {i}',
+                    'status': 'completed',
+                    'task_type': 'object_detection',
+                    'model_type': 'yolo',
+                    'model_name': 'yolo11n',
+                    'dataset_slug': 'ds',
+                    'dataset_id': None,
+                    'params': {'epochs': 10, 'batch_size': 8},
+                    'run_slug': f'run-{i}',
+                    'rq_job_id': f'job-{i}',
+                    'compute_job_id': f'11111111-1111-1111-1111-{i:012d}',
+                    'cj_id': f'11111111-1111-1111-1111-{i:012d}',
+                    'cj_kind': 'train',
+                    'cj_status': 'completed',
+                    'cj_mode': 'auto',
+                    'cj_requested_gpu_uuid': None,
+                    'cj_assigned_gpu_uuid': None,
+                    'cj_gpu_name': None,
+                    'cj_queue_reason': None,
+                    'cj_error_code': None,
+                    'cj_error_message': None,
+                    'cj_progress_current': 10,
+                    'cj_progress_total': 10,
+                    'cj_input_name': None,
+                    'cj_input_bytes': None,
+                    'cj_created_at': None,
+                    'cj_started_at': None,
+                    'cj_finished_at': None,
+                }
+                for i in range(count)
+            ]
+
+            def fake_execute(sql, _args=()):
+                res = MagicMock()
+                if 'from "user"' in sql:
+                    res.fetchone.return_value = {'id': 'alice', 'emailVerified': True, 'banned': False}
+                else:
+                    res.fetchall.return_value = rows
+                return res
+
+            conn = MagicMock()
+            conn.__enter__.return_value = conn
+            conn.execute.side_effect = fake_execute
+            request = Request({'type': 'http', 'headers': [(b'x-user-id', b'alice')]})
+
+            with patch.object(type(main.resource_repository), 'enabled', new_callable=PropertyMock, return_value=True), \
+                 patch.object(main.resource_repository, '_connect', return_value=conn) as connect_mock, \
+                 patch.object(main.training_service, 'list_runs', side_effect=AssertionError('list_runs must not be called')), \
+                 patch.object(main.training_service, 'get_training_metrics', side_effect=AssertionError('results.csv must not be read')), \
+                 patch.object(main.compute, 'get_job', side_effect=AssertionError('N+1 compute.get_job must not be called')):
+                result = main.list_tasks(request)
+
+            self.assertEqual(connect_mock.call_count, 1)
+            self.assertEqual(conn.execute.call_count, 2)
+            self.assertEqual(len(result['tasks']), count)
+            self.assertEqual(result['tasks'][0]['computeJob']['status'], 'completed')
+
+    def test_get_task_reads_only_target_run_directory_and_enforces_ownership(self):
+        from unittest.mock import MagicMock
+        from dataset_storage import owner_run_path
+
+        with tempfile.TemporaryDirectory() as temp:
+            runs = Path(temp) / 'runs'
+            run_a1 = owner_run_path(runs, 'alice', 'run-1')
+            run_a2 = owner_run_path(runs, 'alice', 'run-2')
+            run_b1 = owner_run_path(runs, 'bob', 'run-1')
+            for idx, rdir in enumerate((run_a1, run_a2, run_b1), 1):
+                rdir.mkdir(parents=True)
+                (rdir / 'results.csv').write_text(f'epoch,train/loss\n{idx},0.{idx}\n', encoding='utf-8')
+                (rdir / 'best.pt').write_bytes(b'weights')
+
+            row_a1 = {
+                'id': '00000000-0000-0000-0000-000000000001',
+                'owner_user_id': 'alice',
+                'display_name': 'Alice Run 1',
+                'status': 'completed',
+                'task_type': 'object_detection',
+                'model_type': 'yolo',
+                'model_name': 'yolo11n',
+                'dataset_slug': 'ds',
+                'params': {'epochs': 5},
+                'run_slug': 'run-1',
+                'storage_path': str(run_a1),
+                'cj_id': None,
+            }
+
+            def fake_execute(sql, args=()):
+                res = MagicMock()
+                if 'from "user"' in sql:
+                    res.fetchone.return_value = {'id': args[0], 'emailVerified': True, 'banned': False}
+                else:
+                    res.fetchone.return_value = row_a1 if args[0] == 'alice' else None
+                return res
+
+            conn = MagicMock()
+            conn.__enter__.return_value = conn
+            conn.execute.side_effect = fake_execute
+
+            with patch.object(type(main.resource_repository), 'enabled', new_callable=PropertyMock, return_value=True), \
+                 patch.object(main.resource_repository, '_connect', return_value=conn), \
+                 patch.object(main.training_service, 'runs_dir', runs), \
+                 patch.object(main.training_service, 'list_runs', side_effect=AssertionError('list_runs must not be called')):
+                res = main.get_task(row_a1['id'], Request({'type': 'http', 'headers': [(b'x-user-id', b'alice')]}))
+                self.assertEqual(res['latestMetrics'], {'epoch': '1', 'train/loss': '0.1'})
+                self.assertTrue(any(f['name'] == 'best.pt' for f in res['files']))
+                with self.assertRaises(HTTPException) as not_found:
+                    main.get_task(row_a1['id'], Request({'type': 'http', 'headers': [(b'x-user-id', b'bob')]}))
+                self.assertEqual(not_found.exception.status_code, 404)
+
+    def test_model_app_describe_many_batches_releases_and_usage_queries(self):
+        from unittest.mock import MagicMock
+        import model_app_service
+
+        rows = [
+            {'id': 'app-1', 'owner_user_id': 'alice', 'name': 'One', 'slug': 'one', 'description': '', 'published': True, 'active_version': 1},
+            {'id': 'app-2', 'owner_user_id': 'alice', 'name': 'Two', 'slug': 'two', 'description': '', 'published': False, 'active_version': None},
+            {'id': 'app-3', 'owner_user_id': 'alice', 'name': 'Three', 'slug': 'three', 'description': '', 'published': False, 'active_version': None},
+        ]
+        releases = [
+            {'app_id': 'app-1', 'version': 1, 'run_slug': 'run-1', 'model_type': 'mask_rcnn', 'task_type': 'segmentation',
+             'tested_at': None, 'checkpoint_sha256': 'abc', 'created_at': None},
+        ]
+        usages = [
+            {'model_app_id': 'app-1', 'requests': 4, 'completed': 3, 'failed': 1, 'pending': 0, 'averageQueueSeconds': 1.25},
+        ]
+        conn = MagicMock()
+        conn.execute.side_effect = [
+            MagicMock(fetchall=MagicMock(return_value=releases)),
+            MagicMock(fetchall=MagicMock(return_value=usages)),
+        ]
+        result = model_app_service.describe_many(conn, rows, managing=True)
+        self.assertEqual(conn.execute.call_count, 2)
+        self.assertIn('is_model_app', conn.execute.call_args_list[1].args[0])
+        self.assertEqual(result[0]['taskType'], 'instance_segmentation')
+        self.assertEqual(result[0]['usage']['requests'], 4)
+        self.assertEqual(result[1]['usage'], {'requests': 0, 'completed': 0, 'failed': 0, 'pending': 0, 'averageQueueSeconds': None})
+
+    def test_studio_project_deletion_requires_authenticated_matching_owner(self):
+        import label_studio_api as api
+        request = Request({'type': 'http', 'headers': [(b'authorization', b'Bearer secret')]})
+        wrong = Request({'type': 'http', 'headers': [(b'authorization', b'Bearer wrong')]})
+        with patch.dict(os.environ, {'LABEL_STUDIO_BRIDGE_SECRET': 'secret'}), \
+             patch.object(api, 'owner', return_value={'id': 'alice'}), \
+             patch.object(api.jobs, 'finish_project_deletion') as finish:
+            for endpoint in (api.studio_project_deleted, api.prepare_project_deletion):
+                with self.assertRaises(HTTPException) as err:
+                    endpoint(12, wrong)
+                self.assertEqual(err.exception.status_code, 401)
+            with self.assertRaises(HTTPException) as err:
+                api.studio_project_deleted(12, request, api.ProjectDeletedInput(owner_user_id='bob', ls_project_id=12))
+            self.assertEqual(err.exception.status_code, 403)
+            finish.assert_not_called()
