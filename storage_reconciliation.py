@@ -52,27 +52,43 @@ def breakdown(root, projects, attributes=_attributes):
     return totals
 
 
-def reconcile(owner_id: str | None = None):
+def request_storage_reconcile(owner_id: str):
+    """Invalidate after a committed deletion, even if a scan is already running."""
+    from resource_repository import resource_repository as registry
+    from storage_service import enabled
+    if not enabled():
+        return
+    try:
+        with registry._connect() as connection:
+            connection.execute("""update storage_accounts set reconciled_at=null,updated_at=clock_timestamp()
+                where owner_user_id=%s and state='ready'""", (owner_id,))
+    except Exception:
+        logging.getLogger(__name__).warning('Storage refresh deferred to the periodic scan.', exc_info=True)
+
+
+def reconcile(owner_id: str | None = None, *, requested_only=False):
     from resource_repository import resource_repository as registry
     from storage_service import enabled, ledger
     if not enabled():
         return
     with registry._connect() as connection:
-        if owner_id is not None:
-            rows = connection.execute(
-                "select owner_user_id,project_id from storage_accounts where state='ready' and owner_user_id=%s",
-                (owner_id,),
-            ).fetchall()
-        else:
-            rows = connection.execute("select owner_user_id,project_id from storage_accounts where state='ready'").fetchall()
+        rows = connection.execute("""select owner_user_id,project_id,updated_at from storage_accounts
+            where state='ready' and (%s::text is null or owner_user_id=%s)
+            and (not %s or reconciled_at is null)""", (owner_id, owner_id, requested_only)).fetchall()
     if not rows:
         return
     totals = breakdown(Path(os.environ.get('STORAGE_INVENTORY_ROOT', '/userdata-readonly')),
                        {row['project_id']: row['owner_user_id'] for row in rows})
+    refreshed = []
     with registry._connect() as connection:
-        for owner, values in totals.items():
-            connection.execute("update storage_accounts set breakdown=%s::jsonb,reconciled_at=now() where owner_user_id=%s and state='ready'",
-                               (json.dumps(values), owner))
-    for owner in totals:
+        for row in rows:
+            # Do not publish a stale scan over a newer deletion or account change.
+            owner = row['owner_user_id']
+            result = connection.execute("""update storage_accounts set breakdown=%s::jsonb,reconciled_at=now()
+                where owner_user_id=%s and project_id=%s and state='ready' and updated_at=%s""",
+                (json.dumps(totals[owner]), owner, row['project_id'], row['updated_at']))
+            if result.rowcount:
+                refreshed.append(owner)
+    for owner in refreshed:
         ledger.trim_idle(owner)
-    logging.getLogger(__name__).info('Storage category snapshots updated for %s accounts', len(totals))
+    logging.getLogger(__name__).info('Storage category snapshots updated for %s accounts', len(refreshed))

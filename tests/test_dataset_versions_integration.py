@@ -67,6 +67,16 @@ class DatasetVersionIntegrationTests(unittest.TestCase):
             (b'x-user-id', owner.encode()), (b'x-user-email', f'{owner}@example.invalid'.encode()),
         ]})
 
+    def test_only_committed_dataset_delete_requests_storage_refresh(self):
+        imported = main.import_dataset(main.StagedImportRequest(uploadToken=self.stage()), self.request())
+        name = imported['dataset_name']
+        with patch.object(main, 'request_storage_reconcile') as refresh:
+            with self.assertRaises(main.HTTPException):
+                main.delete_dataset(name, self.request('bob'))
+            refresh.assert_not_called()
+            main.delete_dataset(name, self.request())
+            refresh.assert_called_once_with('alice')
+
     def test_imports_create_distinct_versions_without_overwriting(self):
         first = main.import_dataset(main.StagedImportRequest(uploadToken=self.stage()), self.request())
         original = registry.get_dataset('alice', first['dataset_name'])
@@ -180,7 +190,9 @@ class DatasetVersionIntegrationTests(unittest.TestCase):
         self.assertEqual(denied.exception.status_code, 404)
         stage = self.store.consuming_path(token, 'alice')
         self.assertTrue(stage.exists())
-        main.cancel_dataset_import(import_id, self.request())
+        with patch.object(main, 'request_storage_reconcile') as refresh:
+            main.cancel_dataset_import(import_id, self.request())
+            refresh.assert_called_once_with('alice')
         self.assertFalse(stage.exists())
         self.assertTrue(self.store.peek(other, 'bob')[1].exists())
         with registry._connect() as connection:
