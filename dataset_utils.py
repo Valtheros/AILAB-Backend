@@ -665,7 +665,7 @@ def _valid_bbox(bbox: Any) -> bool:
     return all(math.isfinite(value) for value in (x, y, width, height)) and width > 0 and height > 0
 
 
-def _validate_coco_structure(data: dict[str, Any], label: str) -> None:
+def _validate_coco_structure(data: dict[str, Any], label: str) -> set[Any]:
     images = data.get("images", [])
     annotations = data.get("annotations", [])
     categories = data.get("categories", [])
@@ -695,6 +695,7 @@ def _validate_coco_structure(data: dict[str, Any], label: str) -> None:
     if not category_ids:
         raise ValueError(f"COCO file {label} requires at least one category.")
 
+    polygon_ids = set()
     for annotation in annotations:
         if not isinstance(annotation, dict):
             raise ValueError(f"COCO file {label} contains a non-object annotation row.")
@@ -706,6 +707,9 @@ def _validate_coco_structure(data: dict[str, Any], label: str) -> None:
             raise ValueError(
                 f"COCO file {label} annotation references unknown category id {annotation.get('category_id')}."
             )
+        if isinstance(annotation.get("segmentation"), list):
+            polygon_ids.add(annotation["category_id"])
+    return polygon_ids
 
 
 def _valid_coco_segmentation(segmentation: Any, image_dimensions: tuple[float, float] | None = None) -> bool:
@@ -780,6 +784,7 @@ def _inspect_coco_files(dataset_dir: Path, sample_records: int | None = None) ->
     }
     class_names: dict[Any, str] = {}
     used_category_ids: set[Any] = set()
+    polygon_ids: set[Any] = set()
     invalid_coco_segmentations = 0
     try:
         image_index = _build_image_basename_index(dataset_dir)
@@ -798,7 +803,7 @@ def _inspect_coco_files(dataset_dir: Path, sample_records: int | None = None) ->
         if not isinstance(data, dict):
             continue
         try:
-            _validate_coco_structure(data, relative_file)
+            polygon_ids.update(_validate_coco_structure(data, relative_file))
         except ValueError as exc:
             stats["errors"].append(str(exc))
             continue
@@ -917,6 +922,9 @@ def _inspect_coco_files(dataset_dir: Path, sample_records: int | None = None) ->
         sorted_categories = sorted(class_names.items(), key=sort_key)
         stats["category_ids"] = [category_id for category_id, _name in sorted_categories]
         stats["classes"] = [name for _category_id, name in sorted_categories]
+        # The structural pass covers every split even when image inspection is sampled.
+        stats["polygon_category_ids"] = [key for key, _ in sorted_categories if key in polygon_ids]
+        stats["polygon_classes"] = [name for key, name in sorted_categories if key in polygon_ids]
         used_categories = [
             (category_id, name)
             for category_id, name in sorted_categories
@@ -1596,7 +1604,7 @@ def _write_coco_semantic_export(dataset_dir: Path, output_root: Path, metadata: 
 
     coco_files = metadata.get("coco_files", [])
     documents: list[tuple[Path, dict[str, Any]]] = []
-    category_ids: set[Any] = set()
+    category_ids = metadata["coco"]["polygon_category_ids"]
     for relative_file in coco_files:
         annotation_path = dataset_dir / relative_file
         data = _read_json_limited(annotation_path)
@@ -1604,17 +1612,10 @@ def _write_coco_semantic_export(dataset_dir: Path, output_root: Path, metadata: 
             continue
         _validate_coco_structure(data, relative_file)
         documents.append((annotation_path, data))
-        for annotation in data.get("annotations", []):
-            if isinstance(annotation, dict) and isinstance(annotation.get("segmentation"), list):
-                category_ids.add(annotation.get("category_id"))
     if not category_ids:
         raise ValueError(f"Dataset '{dataset_dir.name}' has no COCO polygon masks to export for DeepLabV3+.")
 
-    sort_key = lambda value: (0, int(value)) if str(value).isdigit() else (1, str(value))
-    category_to_class = {
-        category_id: index + 1
-        for index, category_id in enumerate(sorted(category_ids, key=sort_key))
-    }
+    category_to_class = {key: index for index, key in enumerate(category_ids, start=1)}
     image_index = _build_image_basename_index(dataset_dir)
     wrote_train = False
     warnings: list[str] = []
@@ -1793,6 +1794,9 @@ def prepare_dataset_for_model(dataset_dir: Path, model_type: str, extra_args: di
                 )
             return _prepared_response(dataset_dir, model_type, metadata, dataset_dir, "semantic_masks")
         if _has_coco_semantic_masks(metadata):
+            metadata["classes"] = metadata["coco"]["polygon_classes"]
+            if len(metadata["classes"]) >= 255:
+                raise ValueError("DeepLabV3+ COCO masks support up to 254 foreground classes. IDs 0 and 255 are reserved.")
             export_root, cache_hit, fingerprint, warnings = _cached_generated_export(
                 dataset_dir,
                 model_type,

@@ -272,6 +272,9 @@ class TrainingService:
                 self._assert_dataset_matches_model(dataset_path, model_type, task_type, extra_args=extra_args or {})
                 prepared_dataset = prepare_dataset_for_model(dataset_path, model_type, extra_args=extra_args or {})
                 dataset_metadata = prepared_dataset["metadata"]
+                if model_type == "deeplabv3plus" and "semantic_masks" not in dataset_metadata["formats"]:
+                    # COCO polygons are remapped to 1..N; 0 is always background.
+                    extra_args = {**(extra_args or {}), "num_classes": len(dataset_metadata["classes"]) + 1, "ignore_index": 255}
                 if label_schema.get("origin") == "label_studio":
                     dataset_metadata["label_schema"] = label_schema
                 worker_dataset_path = Path(prepared_dataset["dataset_path"])

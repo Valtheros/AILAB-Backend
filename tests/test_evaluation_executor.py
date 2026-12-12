@@ -98,16 +98,20 @@ class EvaluationExecutorTests(unittest.TestCase):
             masks.mkdir()
             (root / 'test' / '_classes.csv').write_text('id,name\n0,background\n1,junction\n2,curve\n')
             Image.new('RGB', (8, 8)).save(images / 'one.png')
-            Image.fromarray(np.full((8, 8), 2, dtype=np.uint8)).save(masks / 'one.png')
+            pixels = np.full((8, 8), 2, dtype=np.uint8)
+            pixels[0, 0] = 254
+            Image.fromarray(pixels).save(masks / 'one.png')
             (images / 'broken.jpg').write_bytes(b'bad')
             writer = MagicMock()
             entry = {'model': ConstantSegmenter(), 'classes': ['background', 'curve', 'junction'],
+                     'ignore_index': 254,
                      'image_size': 8, 'device': 'cpu', 'class_schema_verified': True}
             with patch('segmentation_inference.load_segmenter', return_value=entry), \
                  patch('evaluation_executor._record_progress'):
                 result = _evaluate_semantic({}, root, {}, root, writer, 'cpu')
             self.assertEqual((result['status'], result['evaluated'], result['skipped']), ('partial', 1, 1))
             self.assertEqual(result['metrics']['pixelAccuracy'], 1.0)
+            self.assertEqual(writer.save_mask.call_args_list[0].args[1][0, 0], 255)
             self.assertEqual(result['classMapping']['2'], 'curve')
 
     def test_semantic_evaluation_rejects_checkpoint_with_unknown_class_names(self):

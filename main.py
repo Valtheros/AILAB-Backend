@@ -248,7 +248,8 @@ class ResourcePlanPreviewRequest(BaseModel):
 
 
 class StagedImportRequest(BaseModel):
-    uploadToken: str = Field(min_length=20, max_length=128)
+    uploadToken: str | None = Field(default=None, min_length=20, max_length=128)
+    importId: uuid.UUID | None = None
     collectionId: uuid.UUID | None = None
 
 
@@ -852,7 +853,7 @@ async def job_events(job_id: str, request: Request):
 
 
 @app.get("/api/datasets")
-def list_datasets(request: Request):
+def list_datasets(request: Request, includePending: bool = False):
     request_owner = _require_request_user_id(request)
     datasets = []
     if not DATASET_DIR.exists():
@@ -883,6 +884,9 @@ def list_datasets(request: Request):
         profile = _dataset_profile(metadata, record.get("index_stats") if record else None)
         label_schema = metadata.get("label_schema") or {}
         label_schema = label_schema if isinstance(label_schema, dict) and label_schema.get("origin") == "label_studio" else None
+        polygon_ids = (metadata.get("coco") or {}).get("polygon_category_ids")
+        if not label_schema and polygon_ids and "semantic_masks" not in metadata["formats"]:
+            label_schema = {"origin": "coco", "num_classes": len(polygon_ids) + 1}
         created = record["created_at"].isoformat() if record and record.get("created_at") else datetime.fromtimestamp(item.stat().st_ctime, timezone.utc).isoformat()
         datasets.append(
             {
@@ -896,7 +900,7 @@ def list_datasets(request: Request):
                 "classes": profile["classes"],
                 "classesKnown": profile["classes_known"],
                 "maskClassIds": profile["mask_class_ids"],
-                "labelSchema": {"origin": "label_studio", "numClasses": label_schema.get("num_classes")} if label_schema else None,
+                "labelSchema": {"origin": label_schema["origin"], "numClasses": label_schema.get("num_classes")} if label_schema else None,
                 "createdAt": created,
                 "size": format_bytes(metadata["size_bytes"]),
                 "tasks": metadata["tasks"],
@@ -919,7 +923,19 @@ def list_datasets(request: Request):
             }
         )
 
-    return {"datasets": datasets}
+    result = {"datasets": datasets}
+    if includePending and resource_repository.enabled:
+        with resource_repository._connect() as connection:
+            pending = connection.execute(
+                """select id,slug from dataset_import_intents
+                   where owner_user_id=%s and status='pending' order by created_at""", (request_owner,)
+            ).fetchall()
+        result["pendingImports"] = [
+            {"id": str(row["id"]), "name": row["slug"],
+             "canCancel": not owner_dataset_path(DATASET_DIR, request_owner, row["slug"]).exists()}
+            for row in pending
+        ]
+    return result
 
 
 @app.post("/api/datasets/inspect-upload")
@@ -927,6 +943,47 @@ async def inspect_dataset_upload(request: Request, file: UploadFile = File(...))
     _require_request_user_id(request)
     result = await _inspect_uploaded_zip(request, file)
     return {"status": "success", **result}
+
+
+def _import_by_id(owner_id: str, import_id: uuid.UUID):
+    if not resource_repository.enabled:
+        raise HTTPException(status_code=503, detail="Dataset registry is unavailable")
+    with resource_repository._connect() as connection:
+        row = connection.execute(
+            "select token_sha256,slug from dataset_import_intents where owner_user_id=%s and id=%s",
+            (owner_id, import_id),
+        ).fetchone()
+    if not row:
+        raise HTTPException(status_code=404, detail="Import not found.")
+    return row
+
+
+@app.delete("/api/datasets/imports/{import_id}")
+def cancel_dataset_import(import_id: uuid.UUID, request: Request):
+    owner_id = _require_request_user_id(request)
+    row = _import_by_id(owner_id, import_id)
+    digest, slug = row["token_sha256"], row["slug"]
+    try:
+        with named_file_lock(DATASET_DIR, dataset_lock_name(owner_id, digest), "dataset import"), \
+                resource_repository.dataset_guard(owner_id, slug) as connection:
+            # Never remove the destination. A database failure after rename is recoverable.
+            if owner_dataset_path(DATASET_DIR, owner_id, slug).exists():
+                raise HTTPException(status_code=409, detail="Files already moved. Resume the import instead.")
+            removed = connection.execute(
+                """delete from dataset_import_intents where owner_user_id=%s and id=%s
+                   and status='pending' and dataset_id is null returning id""", (owner_id, import_id)
+            ).fetchone()
+            if not removed:
+                raise HTTPException(status_code=409, detail="Import is no longer pending.")
+            token = staged_uploads.find_token(owner_id, digest)
+            if token:
+                stage = staged_uploads.consuming_path(token, owner_id)
+                if not stage.exists():
+                    stage = stage.with_name(token)
+                shutil.rmtree(stage)
+    except (FileExistsError, ValueError) as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    return {"status": "cancelled"}
 
 
 @app.post("/api/datasets/import")
@@ -939,11 +996,14 @@ def import_dataset(payload: StagedImportRequest, request: Request):
 def _import_dataset(payload: StagedImportRequest, request: Request):
     owner_id = _require_request_user_id(request)
     token = payload.uploadToken
-    if not token or any(character not in 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_' for character in token):
-        raise HTTPException(status_code=400, detail='Invalid upload token')
     if not resource_repository.enabled:
         raise HTTPException(status_code=503, detail='Dataset registry is unavailable')
-    token_hash = hashlib.sha256(token.encode('ascii')).hexdigest()
+    if payload.importId and not token:
+        token_hash = _import_by_id(owner_id, payload.importId)["token_sha256"]
+    elif token and not payload.importId and re.fullmatch(r'[a-zA-Z0-9_-]+', token):
+        token_hash = hashlib.sha256(token.encode('ascii')).hexdigest()
+    else:
+        raise HTTPException(status_code=400, detail='Provide one upload token or import ID.')
     try:
         with named_file_lock(DATASET_DIR, dataset_lock_name(owner_id, token_hash), 'dataset import'):
             with resource_repository._connect() as connection:
@@ -951,6 +1011,10 @@ def _import_dataset(payload: StagedImportRequest, request: Request):
                     'select * from dataset_import_intents where owner_user_id=%s and token_sha256=%s',
                     (owner_id, token_hash),
                 ).fetchone()
+            if payload.importId:
+                if not intent or intent["id"] != payload.importId:
+                    raise HTTPException(status_code=404, detail="Import not found.")
+                token = staged_uploads.find_token(owner_id, token_hash)
             if not intent:
                 staged, extracted_dir, stage_dir = staged_uploads.peek(token, owner_id)
                 original_name = validate_slug(str(staged['dataset_name']), 'dataset name')
@@ -978,7 +1042,7 @@ def _import_dataset(payload: StagedImportRequest, request: Request):
                 raise HTTPException(status_code=409, detail='This upload is already associated with another dataset collection.')
             dataset_name = str(intent['slug'])
             target_dir = owner_dataset_path(DATASET_DIR, owner_id, dataset_name)
-            stage_dir = staged_uploads.consuming_path(token, owner_id)
+            stage_dir = staged_uploads.consuming_path(token, owner_id) if token else None
             with resource_repository.dataset_guard(owner_id, dataset_name) as connection:
                 if not connection.execute('select 1 from "user" where id=%s and not coalesce(banned,false) for share', (owner_id,)).fetchone():
                     raise HTTPException(status_code=403, detail='This account is disabled.')
@@ -994,6 +1058,8 @@ def _import_dataset(payload: StagedImportRequest, request: Request):
                 else:
                     metadata = dict(intent['metadata'])
                     if not target_dir.exists():
+                        if not stage_dir:
+                            raise HTTPException(status_code=410, detail="Upload expired. Cancel the import and upload the ZIP again.")
                         if stage_dir.is_dir():
                             staged = StagedUploadStore._read_manifest(stage_dir)
                             if staged.get('owner_id') != owner_id or staged.get('token') != token:
@@ -1028,7 +1094,7 @@ def _import_dataset(payload: StagedImportRequest, request: Request):
                                        (record['id'], intent['id']))
                     from notification_service import emit
                     emit(connection, owner_id, f"dataset-import:{intent['id']}", 'import', 'completed', '/dataset')
-            if stage_dir.exists():
+            if stage_dir and stage_dir.exists():
                 shutil.rmtree(stage_dir, ignore_errors=True)
             return {**_dataset_response(dataset_name, metadata), 'id': str(record['id']),
                     'collectionId': str(intent['collection_id']), 'version': intent['version'], 'contentSha256': intent['content_sha256']}
@@ -1529,7 +1595,7 @@ def admin_delete_user_resources(user_id: str, request: Request):
         if not job_id:
             continue
         while time.monotonic() < deadline:
-            if training_service.get_container_status(str(job_id)) in TERMINAL_STATUSES | {"not_found", "stopped"}:
+            if training_service.get_container_status(str(job_id)) in TERMINAL_STATUSES | {"not_found"}:
                 break
             time.sleep(0.25)
         else:

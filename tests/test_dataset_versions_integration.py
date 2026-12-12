@@ -83,6 +83,36 @@ class DatasetVersionIntegrationTests(unittest.TestCase):
                                 collectionId=first['collectionId']), self.request('bob'))
         self.assertEqual(error.exception.status_code, 404)
 
+    def test_deeplab_coco_queue_uses_polygon_names_and_background_even_with_stale_draft(self):
+        import compute_repository
+        from services.training_service import TrainingService
+        source = self.root / 'roads'
+        for split in ('train', 'test'):
+            directory = source / split
+            directory.mkdir(parents=True)
+            data = {'images': [], 'annotations': [], 'categories': [
+                {'id': 40, 'name': 'grass'}, {'id': 0, 'name': 'project'}, {'id': 9, 'name': 'road'}]}
+            for index, category in enumerate((9, 40), 1):
+                name = f'{index}.png'
+                Image.new('RGB', (64, 64), (index * 80, 40, 30)).save(directory / name)
+                data['images'].append({'id': index, 'file_name': name, 'width': 64, 'height': 64})
+                data['annotations'].append({'id': index, 'image_id': index, 'category_id': category,
+                    'bbox': [1, 1, 30, 30], 'segmentation': [[1, 1, 31, 1, 31, 31, 1, 31]], 'area': 900, 'iscrowd': 0})
+            (directory / '_annotations.coco.json').write_text(json.dumps(data))
+        token = self.store.create('alice', 'roads', source, inspect_dataset_for_upload(source))['token']
+        result = main.import_dataset(main.StagedImportRequest(uploadToken=token), self.request())
+        dataset, = main.list_datasets(self.request())['datasets']
+        self.assertEqual(dataset['labelSchema'], {'origin': 'coco', 'numClasses': 3})
+        service = TrainingService()
+        service.dataset_dir, service.runs_dir = self.root, self.root / 'runs'
+        job_id = service.start_training_container('segmentation', 'deeplabv3plus', 'deeplabv3plus', 1, 2, 'roads',
+            dataset_name=result['dataset_name'], owner_id='alice', execution={'mode': 'cpu'},
+            extra_args={'num_classes': 2, 'workers': 0, 'device': 'cpu', 'image_size': 64,
+                        'encoder_name': 'resnet18', 'encoder_weights': 'none', 'decoder_channels': 64})
+        config = compute_repository.get_job('alice', job_id, public=False)['payload']
+        self.assertEqual(config['extra_args']['num_classes'], 3)
+        self.assertEqual(config['dataset_metadata']['classes'], ['road', 'grass'])
+
     def test_dataset_collection_requires_a_real_owner(self):
         from psycopg.errors import ForeignKeyViolation
 
@@ -100,6 +130,62 @@ class DatasetVersionIntegrationTests(unittest.TestCase):
         repeated = main.import_dataset(payload, self.request())
         self.assertEqual(recovered['id'], repeated['id'])
         self.assertEqual(len(registry.list_datasets('alice')), 1)
+
+    def test_resume_after_refresh_and_expiry_is_owner_scoped(self):
+        token = self.stage()
+        with patch.object(main, '_write_dataset_metadata', side_effect=OSError('disk unavailable')):
+            with self.assertRaises(OSError):
+                main.import_dataset(main.StagedImportRequest(uploadToken=token), self.request())
+        with patch('staged_uploads.time.time', return_value=10**11):
+            self.store.cleanup()
+        self.assertEqual(main.list_datasets(self.request('bob'), True)['pendingImports'], [])
+        pending, = main.list_datasets(self.request(), True)['pendingImports']
+        self.assertTrue(pending['canCancel'])
+        self.assertNotIn(token, str(pending))
+        payload = main.StagedImportRequest(importId=pending['id'])
+        with self.assertRaises(main.HTTPException) as denied:
+            main.import_dataset(payload, self.request('bob'))
+        self.assertEqual(denied.exception.status_code, 404)
+        resumed = main.import_dataset(payload, self.request())
+        self.assertEqual(resumed['version'], 1)
+        self.assertEqual(main.import_dataset(payload, self.request())['id'], resumed['id'])
+        self.assertEqual(main.list_datasets(self.request(), True)['pendingImports'], [])
+
+    def test_cancel_pending_import_releases_only_its_stage_and_keeps_version_gap(self):
+        first = main.import_dataset(main.StagedImportRequest(uploadToken=self.stage()), self.request())
+        token, other = self.stage(), self.stage('bob')
+        payload = main.StagedImportRequest(uploadToken=token, collectionId=first['collectionId'])
+        with patch.object(main, '_write_dataset_metadata', side_effect=OSError('disk unavailable')):
+            with self.assertRaises(OSError):
+                main.import_dataset(payload, self.request())
+        pending, = main.list_datasets(self.request(), True)['pendingImports']
+        import_id = uuid.UUID(pending['id'])
+        with self.assertRaises(main.HTTPException) as denied:
+            main.cancel_dataset_import(import_id, self.request('bob'))
+        self.assertEqual(denied.exception.status_code, 404)
+        stage = self.store.consuming_path(token, 'alice')
+        self.assertTrue(stage.exists())
+        main.cancel_dataset_import(import_id, self.request())
+        self.assertFalse(stage.exists())
+        self.assertTrue(self.store.peek(other, 'bob')[1].exists())
+        with registry._connect() as connection:
+            registry.assert_no_pending_imports(connection, 'alice')
+        third = main.import_dataset(main.StagedImportRequest(uploadToken=self.stage(), collectionId=first['collectionId']), self.request())
+        self.assertEqual(third['version'], 3)
+        self.assertEqual(len(registry.list_datasets('alice')), 2)
+
+    def test_moved_files_are_only_resumable_not_discardable(self):
+        token = self.stage()
+        with patch.object(registry, 'insert_dataset_version', side_effect=RuntimeError('disconnect')):
+            with self.assertRaises(RuntimeError):
+                main.import_dataset(main.StagedImportRequest(uploadToken=token), self.request())
+        pending, = main.list_datasets(self.request(), True)['pendingImports']
+        self.assertFalse(pending['canCancel'])
+        with self.assertRaises(main.HTTPException) as conflict:
+            main.cancel_dataset_import(uuid.UUID(pending['id']), self.request())
+        self.assertEqual(conflict.exception.status_code, 409)
+        resumed = main.import_dataset(main.StagedImportRequest(importId=pending['id']), self.request())
+        self.assertEqual(resumed['dataset_name'], pending['name'])
 
     def test_real_zip_inspection_stages_under_the_owner_and_imports(self):
         content = io.BytesIO()

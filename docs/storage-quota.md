@@ -108,6 +108,24 @@ Lowering only the temporary test account's quota caused a readable 409 while
 its existing data stayed readable. This is not a capacity benchmark or a new
 six-model accuracy/long-training certification.
 
+## Interrupted ZIP imports
+
+Refresh Dataset to recover an interrupted import. The owner-only list
+(`GET /api/datasets?includePending=true`) returns pending IDs, not upload
+tokens. Resume with `POST /api/datasets/import` and `{"importId":"..."}`;
+the original collection, version, hash and write lease checks still apply.
+`DELETE /api/datasets/imports/{id}` discards only a pending stage before
+the destination exists. A cancelled version number stays reserved. After a
+rename, resume instead: never delete a destination to clear an intent.
+If ownership or a hash cannot be verified, preserve the files for inspection.
+Pending imports block account transfer or removal until resolved.
+
+DeepLab COCO exports number polygon categories from 1 across splits, with
+0 for background and 255 for ignored pixels. The checkpoint carries this
+mapping separately from the full source category list. For older exports
+only complete, unambiguous recorded mappings can be used for evaluation;
+do not rewrite old checkpoints or infer IDs from a sampled preview.
+
 ## Owned data
 
 An owner's usage must include all of these, including temporary or retained

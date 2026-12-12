@@ -122,6 +122,21 @@ class StagedUploadStore:
             raise FileNotFoundError("Pending upload was already used") from exc
         return manifest, contained_path(consuming_dir, "dataset"), consuming_dir
 
+    def find_token(self, owner_id: str, token_hash: str) -> str | None:
+        # A browser refresh loses the raw token. Only match this owner's staging manifest.
+        for root in self._roots(owner_id):
+            if not root.is_dir():
+                continue
+            for item in root.iterdir():
+                token = item.name.removeprefix(".consuming-")
+                if hashlib.sha256(token.encode()).hexdigest() != token_hash or item.is_symlink():
+                    continue
+                manifest = self._read_manifest(item)
+                if manifest.get("owner_id") == owner_id and manifest.get("token") == token:
+                    return token
+                raise ValueError("Cannot verify the pending upload owner.")
+        return None
+
     def consuming_path(self, token: str, owner_id: str) -> Path:
         self._validate_token(token)
         roots = self._roots(owner_id)

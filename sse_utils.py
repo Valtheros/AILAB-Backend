@@ -4,7 +4,7 @@ import json
 from typing import Any
 
 
-TERMINAL_STATUSES = {"exited", "failed", "stopped"}
+TERMINAL_STATUSES = {"exited", "failed", "stopped", "cancelled"}
 
 
 def sse_event(event: str, data: Any) -> str:

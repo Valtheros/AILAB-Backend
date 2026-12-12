@@ -261,6 +261,25 @@ class ComputeIntegrationTests(unittest.TestCase):
         self.assertEqual(exc.exception.code, 'IDEMPOTENCY_CONFLICT')
         self.assertEqual(self.create(idempotency_key='input-key')['id'], one['id'])
 
+    def test_queued_train_cancel_is_terminal_for_admin_cleanup(self):
+        import main
+        from starlette.requests import Request
+
+        job = self.create(kind='train')
+        with compute.registry._connect() as c:
+            c.execute("update training_tasks set status='queued', rq_job_id=%s where id=%s",
+                      (str(job['id']), self.runs['alice']))
+            c.execute("update \"user\" set role='admin' where id='bob'")
+        with self.assertRaises(PublicError):
+            compute.registry.delete_user_resource_records('alice')
+        compute.cancel_job('alice', job['id'])
+        self.assertIn(main.training_service.get_container_status(str(job['id'])), main.TERMINAL_STATUSES)
+        request = Request({'type': 'http', 'headers': [(b'x-user-id', b'bob')]})
+        with patch('label_studio_jobs.delete_account_data') as cleanup, patch('main.time.sleep', side_effect=AssertionError):
+            self.assertEqual(main.admin_delete_user_resources('alice', request)['runs'], 1)
+        cleanup.assert_called_once_with('alice')
+        self.assertIsNotNone(compute.registry.get_task('bob', self.runs['bob']))
+
     def test_cleanup_blocks_submissions_before_filesystem_removal(self):
         compute.registry.delete_user_resource_records('alice')
         with self.assertRaises(PublicError) as exc:

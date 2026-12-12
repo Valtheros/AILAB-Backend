@@ -184,7 +184,7 @@ def _evaluate_classification(row, dataset_root, metadata, run_dir, config, write
             'evaluated': int(confusion.sum()), 'skipped': skipped}
 
 
-def _semantic_class_mapping(root: Path, metadata: dict, model_classes: list[str]) -> dict[int, int]:
+def _semantic_class_mapping(root: Path, metadata: dict, model_classes: list[str], ignore_index: int = 255) -> dict[int, int]:
     schema = metadata.get('label_schema') or {}
     declared = None
     if schema.get('task') == 'semantic_segmentation' and schema.get('classes'):
@@ -200,6 +200,8 @@ def _semantic_class_mapping(root: Path, metadata: dict, model_classes: list[str]
                     if len(row) < 2 or not row[0].strip().isdigit():
                         continue
                     class_id, name = int(row[0].strip()), _name(row[1])
+                    if class_id == ignore_index and class_id != 0:
+                        continue
                     if class_id in declared or not 0 <= class_id < 255 or not name:
                         raise ValueError('Semantic class mapping contains duplicate or invalid IDs.')
                     declared[class_id] = name
@@ -285,12 +287,14 @@ def _evaluate_semantic(row, dataset_root, metadata, run_dir, writer, device):
         raise ValueError('The checkpoint does not record a complete semantic class mapping. Its classes cannot be matched reliably.')
     classes = [_name(name) for name in entry['classes']]
     if coco_items:
-        coco_items, class_mapping = _coco_test_data(dataset_root, classes[1:])
+        coco_items, class_mapping = _coco_test_data(dataset_root, classes[1:], semantic=True)
         items = [(path, (info, annotations)) for info, path, annotations in coco_items]
         mapping = None
     else:
         items = indexed_items
-        mapping = _semantic_class_mapping(dataset_root, metadata, classes)
+        ignore_index = int(entry.get('ignore_index', 255))
+        mapping = _semantic_class_mapping(dataset_root, metadata, classes, ignore_index)
+        mapping.pop(ignore_index, None)
         class_mapping = {str(source): classes[destination] for source, destination in mapping.items()}
     if not items:
         return {'status': 'no_test', 'metrics': None, 'evaluated': 0, 'skipped': 0}
@@ -330,7 +334,7 @@ def _evaluate_semantic(row, dataset_root, metadata, run_dir, writer, device):
         if coco_items:
             actual = target
         else:
-            unknown = set(np.unique(target).tolist()) - set(mapping) - {255}
+            unknown = set(np.unique(target).tolist()) - set(mapping) - {ignore_index}
             if unknown:
                 raise ValueError('A semantic mask contains class IDs missing from its declared mapping.')
             actual = np.full(target.shape, 255, dtype=np.uint8)

@@ -51,14 +51,18 @@ def _coco_image_path(root, annotation_path, file_name):
     return next((candidate for candidate in candidates if candidate.is_file()), candidates[0])
 
 
-def _coco_test_data(root, model_classes):
+def _coco_test_data(root, model_classes, *, semantic=False):
     annotation_path = _test_annotation_file(root)
     if annotation_path is None:
         return None
     data = read_json_limited(annotation_path)
     validate_coco_document(data, str(annotation_path))
     categories = data.get('categories', [])
-    mapping = _class_map([category.get('name', '') for category in categories], model_classes)
+    if semantic:
+        # COCO exports may declare an unused parent category with no mask ID.
+        used = {item['category_id'] for item in data.get('annotations', [])}
+        categories = [item for item in categories if item['id'] in used or _name(item.get('name', '')) in model_classes]
+    mapping = [] if semantic and not categories else _class_map([category.get('name', '') for category in categories], model_classes)
     ids = {category['id']: mapped for category, mapped in zip(categories, mapping)}
     by_image = {}
     for annotation in data.get('annotations', []):
