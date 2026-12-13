@@ -269,8 +269,8 @@ class TrainingService:
                 label_schema = dataset_record.get("metadata", {}).get("label_schema", {})
                 if model_type == "deeplabv3plus" and label_schema.get("origin") == "label_studio":
                     extra_args = {**(extra_args or {}), "num_classes": int(label_schema["num_classes"]), "ignore_index": 255}
-                self._assert_dataset_matches_model(dataset_path, model_type, task_type, extra_args=extra_args or {})
-                prepared_dataset = prepare_dataset_for_model(dataset_path, model_type, extra_args=extra_args or {})
+                inspected = self._assert_dataset_matches_model(dataset_path, model_type, task_type, extra_args=extra_args or {})
+                prepared_dataset = prepare_dataset_for_model(dataset_path, model_type, extra_args=extra_args or {}, metadata=inspected)
                 dataset_metadata = prepared_dataset["metadata"]
                 if model_type == "deeplabv3plus" and "semantic_masks" not in dataset_metadata["formats"]:
                     # COCO polygons are remapped to 1..N; 0 is always background.
