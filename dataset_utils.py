@@ -8,6 +8,7 @@ import math
 import shutil
 import time
 import uuid
+from collections import Counter
 from pathlib import Path
 from typing import Any, Iterable
 
@@ -287,7 +288,7 @@ def _yolo_row_kind(parts: list[str], class_count: int) -> str:
     return "invalid"
 
 
-def _yolo_label_image(dataset_dir: Path, label_path: Path) -> Path | None:
+def _paired_yolo_image(dataset_dir: Path, label_path: Path) -> Path | None:
     try:
         relative_parts = list(label_path.relative_to(dataset_dir).parts)
     except ValueError:
@@ -296,17 +297,12 @@ def _yolo_label_image(dataset_dir: Path, label_path: Path) -> Path | None:
     if label_indexes:
         image_parts = list(relative_parts)
         image_parts[label_indexes[-1]] = "images"
-        image_base = dataset_dir.joinpath(*image_parts).with_suffix("")
+        image_base = dataset_dir.joinpath(*image_parts)
         for extension in IMAGE_EXTENSIONS:
             candidate = image_base.with_suffix(extension)
             if candidate.is_file():
                 return candidate
-    matches = [
-        path
-        for path in dataset_dir.rglob(f"{label_path.stem}.*")
-        if path.is_file() and path.suffix.lower() in IMAGE_EXTENSIONS
-    ]
-    return matches[0] if len(matches) == 1 else None
+    return None
 
 
 def _inspect_yolo_labels(
@@ -324,12 +320,18 @@ def _inspect_yolo_labels(
         "errors": [],
     }
 
+    image_stems = None
     for label_path in _iter_yolo_label_files(dataset_dir):
         if max_files is not None and stats["files"] >= max_files:
             break
         stats["files"] += 1
-        if _yolo_label_image(dataset_dir, label_path) is None:
-            stats["orphan_labels"] += 1
+        if _paired_yolo_image(dataset_dir, label_path) is None:
+            # Nonstandard layouts need a unique stem, not a recursive glob per label.
+            if image_stems is None:
+                image_stems = Counter(path.stem for path in _iter_visible_files(dataset_dir)
+                                      if path.suffix.lower() in IMAGE_EXTENSIONS and path.is_file())
+            if image_stems[label_path.stem] != 1:
+                stats["orphan_labels"] += 1
         row_count = 0
         try:
             for line in _iter_text_lines_limited(label_path, label="YOLO label file"):
@@ -995,7 +997,8 @@ def inspect_dataset(dataset_dir: Path, *, sample_files: int | None = None) -> di
     if yaml_error:
         errors.append(yaml_error)
 
-    has_images = count_images(dataset_dir) > 0
+    image_count = count_images(dataset_dir)
+    has_images = image_count > 0
     has_yolo_yaml = yaml_path is not None
     yolo_stats = _inspect_yolo_labels(dataset_dir, len(classes), max_files=sample_files)
     if yaml_path is not None and not yaml_error:
@@ -1103,7 +1106,6 @@ def inspect_dataset(dataset_dir: Path, *, sample_files: int | None = None) -> di
     if not has_images:
         warnings.append("No image files were found.")
 
-    image_count = count_images(dataset_dir)
     if has_semantic_masks and not any(
         format_name in formats for format_name in ("imagefolder", "yolo_detection", "yolo_segmentation", "coco_instances")
     ):
@@ -1760,9 +1762,10 @@ def _cached_generated_export(
         return export_root, False, fingerprint, warnings
 
 
-def prepare_dataset_for_model(dataset_dir: Path, model_type: str, extra_args: dict[str, Any] | None = None) -> dict[str, Any]:
+def prepare_dataset_for_model(dataset_dir: Path, model_type: str, extra_args: dict[str, Any] | None = None,
+                              *, metadata: dict[str, Any] | None = None) -> dict[str, Any]:
     extra_args = extra_args or {}
-    metadata = inspect_dataset(dataset_dir)
+    metadata = dict(metadata) if metadata is not None else inspect_dataset(dataset_dir)
     formats = set(metadata.get("formats", []))
 
     if model_type in {"resnet", "efficientnet"}:

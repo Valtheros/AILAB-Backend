@@ -221,6 +221,26 @@ class TrainerLogicTests(unittest.TestCase):
             self.assertIn("yolo_detection", formats)
             self.assertNotIn("yolo_segmentation", formats)
 
+    def test_yolo_dotted_names_and_unique_fallback(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            labels = root / "train" / "labels"
+            labels.mkdir(parents=True)
+            for split in ("train", "valid"):
+                images = root / split / "images"
+                images.mkdir(parents=True)
+                (images / "frame.rf.123.jpg").touch()
+                (root / split / "ambiguous.jpg").touch()
+            (root / "other.JPG").touch()
+            (labels.parent / "images" / "frame.jpg").touch()
+            for name in ("frame.rf.123", "frame.missing", "other", "ambiguous"):
+                (labels / f"{name}.txt").write_text("0 0.5 0.5 0.25 0.25")
+            with patch.object(Path, "rglob", autospec=True, side_effect=Path.rglob) as glob:
+                stats = inspect_dataset(root)["yolo"]
+            self.assertEqual(stats["files"], 4)
+            self.assertEqual(stats["orphan_labels"], 2)
+            self.assertFalse(any(call.args[1].endswith(".*") for call in glob.call_args_list))
+
     def test_yolo_labels_are_not_inspected_as_semantic_masks(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
